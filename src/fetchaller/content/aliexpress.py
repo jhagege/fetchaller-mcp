@@ -61,6 +61,8 @@ def extract_product_id_from_url(url: str) -> str | None:
 
 # Search URL: /w/wholesale-*.html
 _SEARCH_PATH_RE = re.compile(r"/w/wholesale-(.+?)\.html")
+_DOUBLE_ENCODED_SLASH_RE = re.compile(r"%252[fF]")
+_PRICE_NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 _MAX_SEARCH_PRODUCTS = 60
 _MAX_SEARCH_OUTPUT_CHARS = 100_000
 _MAX_QUERY_CHARS = 512
@@ -77,6 +79,55 @@ def is_aliexpress_search_url(url: str) -> bool:
     if not is_aliexpress(url):
         return False
     return bool(_SEARCH_PATH_RE.search(urlparse(url).path))
+
+
+def decode_search_slug(slug: str) -> str:
+    """Decode a ``/w/wholesale-<slug>.html`` query slug, restoring ``%252F`` slashes."""
+    normalized = _DOUBLE_ENCODED_SLASH_RE.sub("%2F", slug)
+    return unquote(normalized.replace("-", " "))
+
+
+def lowest_search_price(product: object) -> float | None:
+    """Return the lowest finite positive sale price for a search product, or None."""
+    if not isinstance(product, dict):
+        return None
+    prices = product.get("prices")
+    if not isinstance(prices, dict):
+        return None
+    sale = prices.get("salePrice")
+    if not isinstance(sale, dict):
+        return None
+    min_price = sale.get("minPrice")
+    if isinstance(min_price, (int, float)) and not isinstance(min_price, bool):
+        value = float(min_price)
+        if math.isfinite(value) and value > 0:
+            return value
+    elif isinstance(min_price, str) and len(min_price) <= _MAX_PRICE_CHARS:
+        stripped = min_price.strip()
+        if re.fullmatch(r"\d[\d,]*(?:\.\d+)?", stripped):
+            try:
+                value = float(stripped.replace(",", ""))
+                if math.isfinite(value) and value > 0:
+                    return value
+            except ValueError:
+                pass
+    formatted = _price_text(sale.get("formattedPrice"))
+    match = _PRICE_NUMBER_RE.search(formatted)
+    if match is None:
+        return None
+    try:
+        value = float(match.group(0).replace(",", ""))
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def order_search_products_by_price(products: list[dict], *, descending: bool) -> list[dict]:
+    """Order one page's search products by lowest listed sale price; unreadable prices last."""
+    priced = [product for product in products if lowest_search_price(product) is not None]
+    unpriced = [product for product in products if lowest_search_price(product) is None]
+    priced.sort(key=lambda product: lowest_search_price(product) or 0.0, reverse=descending)
+    return priced + unpriced
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +246,52 @@ def new_shopper_label(saving: object) -> str:
     if isinstance(saving, str) and has_positive_price(saving, require_currency=True):
         return f"(new-shopper price, {normalize_currency_signs(saving)} off)"
     return "(new-shopper price)"
+
+
+def search_product_badges(product: dict) -> list[str]:
+    """Return bounded fulfillment badges (``Choice``, ``Free shipping``) from a search card."""
+    is_choice = False
+    is_free_shipping = False
+
+    points = product.get("sellingPoints")
+    if isinstance(points, list):
+        for point in points[:32]:
+            if not isinstance(point, dict):
+                continue
+            tag = point.get("sellingPointTagId")
+            tag_lower = tag.lower() if isinstance(tag, str) and len(tag) <= 128 else ""
+            source = point.get("source")
+            source_lower = source.lower() if isinstance(source, str) and len(source) <= 128 else ""
+            if tag_lower == "choice_atm" or source_lower == "choice_atm":
+                is_choice = True
+            if "freeshipping" in tag_lower or "freeshipping" in source_lower:
+                is_free_shipping = True
+            elif not is_free_shipping:
+                materials = point.get("materials")
+                if isinstance(materials, list):
+                    for material in materials[:8]:
+                        if not isinstance(material, dict) or material.get("type") != "TEXT":
+                            continue
+                        raw = material.get("value")
+                        if not isinstance(raw, str) or len(raw) > 500:
+                            continue
+                        plain = " ".join(_HTML_TAG_RE.sub(" ", raw).split()).lower()
+                        if plain == "free shipping" or plain.startswith("free shipping "):
+                            is_free_shipping = True
+                            break
+
+    if not is_choice:
+        trace = product.get("trace")
+        ut_log = trace.get("utLogMap") if isinstance(trace, dict) else None
+        if isinstance(ut_log, dict) and str(ut_log.get("isChoice", "")).lower() == "true":
+            is_choice = True
+
+    badges: list[str] = []
+    if is_choice:
+        badges.append("Choice")
+    if is_free_shipping:
+        badges.append("Free shipping")
+    return badges
 
 
 def _search_product_title(product: dict) -> str:
@@ -444,6 +541,7 @@ def _format_search_product(idx: int, product: dict) -> str:
         meta_parts.append(f"★{star_rating}")
     if trade_description:
         meta_parts.append(trade_description)
+    meta_parts.extend(search_product_badges(product))
     if meta_parts:
         lines.append(f"   {' | '.join(meta_parts)}")
 
@@ -527,11 +625,13 @@ def format_search_results(
     total: int,
     *,
     answer: str | None = None,
+    note: str = "",
 ) -> str:
     """Format search results into numbered list.
 
     ``answer`` is AliExpress's own explanation of an empty page
     (``zero_result_answer``); it is shown only when nothing is listed.
+    ``note`` is an optional disclosure shown right below the header.
     """
     products = valid_search_products(products)
     query_text = _query_text(query)
@@ -542,6 +642,8 @@ def format_search_results(
         else len(products)
     )
     header = f'Search: "{query_text}" | page {page_number} | {total_count} results'
+    if note:
+        header = f"{header}\n{note}"
     if not products:
         return f"{header}\n\nNo products found." + (f"\n\n{answer}" if answer else "")
 
@@ -602,7 +704,7 @@ def extract_search_products(html: str, url: str) -> str | None:
     parsed = urlparse(url)
     m = _SEARCH_PATH_RE.search(parsed.path)
     if m:
-        query = unquote(m.group(1).replace("-", " "))
+        query = decode_search_slug(m.group(1))
 
     if not products and zero_result_matches(page_info) != 0:
         params = parse_qs(parsed.query)

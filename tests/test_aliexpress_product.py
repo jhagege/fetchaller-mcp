@@ -116,7 +116,15 @@ class TestExtractProductData:
         # MTop was asked for USD, and the search beside it prices in the egress
         # IP's currency: a bare "$" would read as that currency.
         assert (data["sale_price"], data["original_price"]) == ("US $1.09", "US $6.15")
-        assert "  SKU 12000035851121219: US $60.75" in data["sku_prices"].splitlines()
+        assert (data["new_shopper_price"], data["new_shopper_saving"]) == (True, "US $5.06")
+        sku_lines = data["sku_prices"].splitlines()
+        assert sku_lines[0] == (
+            "  Bundle=LD2450, Ships From=China Mainland, Color=1pcs (SKU 12000035851121206): US $1.09"
+        )
+        assert (
+            "  Bundle=LD2450 Test KIT, Ships From=China Mainland, Color=10pcs (SKU 12000035851121219): US $60.75 (out of stock)"
+            in sku_lines
+        )
         assert (data["rating"], data["review_count"]) == ("4.8", "173")
         assert (data["store_name"], data["positive_rate"]) == ("Shenzhen Hi-Link module Store", "97.6")
         assert data["stock"] == "80"
@@ -131,7 +139,11 @@ class TestExtractProductData:
         data = _extract_product_data(READ_GBP)
 
         assert (data["sale_price"], data["original_price"]) == ("£0.87", "£4.90")
-        assert "  SKU 12000035851121219: £48.42" in data["sku_prices"].splitlines()
+        assert (data["new_shopper_price"], data["new_shopper_saving"]) == (True, "£4.03")
+        assert (
+            "  Bundle=LD2450 Test KIT, Ships From=China Mainland, Color=10pcs (SKU 12000035851121219): £48.42 (out of stock)"
+            in data["sku_prices"].splitlines()
+        )
         assert "￡" not in _format_output(PRODUCT_ID, data, None)
 
     def test_shipping_is_the_fee_mtop_formatted_for_its_destination(self, monkeypatch):
@@ -155,6 +167,155 @@ class TestExtractProductData:
         assert data["shipping"] == "Free shipping"
         assert data["ship_to"] == "Canada"
         assert data["delivery_days"] == "14"
+        assert data["sku_prices"] == "  Color=8GB 128GB Grey (SKU 12000058211905285): C$518.68"
+        assert (data["new_shopper_price"], data["new_shopper_saving"]) == (True, "C$776.31")
+
+    def test_sku_pricing_orders_in_stock_cheapest_first_and_marks_sold_out(self):
+        data = _extract_product_data(READ_USD)
+        sku_lines = data["sku_prices"].splitlines()
+
+        assert len(sku_lines) == 16
+        in_stock = [line for line in sku_lines if not line.endswith("(out of stock)")]
+        sold_out = [line for line in sku_lines if line.endswith("(out of stock)")]
+        assert len(in_stock) == 7
+        assert len(sold_out) == 9
+        # All in-stock SKUs come before sold-out SKUs, sorted cheapest first.
+        assert sku_lines[:7] == in_stock
+        assert sku_lines[7:] == sold_out
+        assert in_stock[0].endswith(": US $1.09")
+        assert in_stock[-1].endswith(": US $42.35")
+        assert sold_out[-1].endswith(": US $60.75 (out of stock)")
+
+        rendered = _format_output(PRODUCT_ID, data, None)
+        assert "SKU Pricing:\n" + "\n".join(sku_lines) in rendered
+
+    def test_sku_pricing_preserves_colons_in_variant_names(self):
+        payload = {
+            "data": {
+                "result": {
+                    "itemId": "1005006367324382",
+                    "PRODUCT_TITLE": {"text": "RC Truck"},
+                    "SHOP_CARD_PC": {"storeName": "RC Store"},
+                    "PRICE": {
+                        "targetSkuPriceInfo": {"salePriceString": "$64.99"},
+                        "skuPriceInfoMap": {
+                            "1200001": {"salePriceString": "$64.99"},
+                            "1200002": {"salePriceString": "$72.50"},
+                        },
+                    },
+                    "SKU": {
+                        "skuProperties": [
+                            {
+                                "skuPropertyId": 14,
+                                "skuPropertyName": "Color",
+                                "skuPropertyValues": [
+                                    {"propertyValueIdLong": 1, "propertyValueDisplayName": "1:16 Blue Brushless"},
+                                    {"propertyValueIdLong": 2, "propertyValueDisplayName": "1:16 Red 2B"},
+                                ],
+                            }
+                        ],
+                        "skuPaths": [
+                            {"skuIdStr": "1200001", "path": "14:1", "salable": True, "skuStock": 5},
+                            {"skuIdStr": "1200002", "path": "14:2", "salable": False, "skuStock": 0},
+                        ],
+                    },
+                }
+            }
+        }
+        data = _extract_product_data(payload)
+        rendered = _format_output("1005006367324382", data, None)
+
+        assert "  Color=1:16 Blue Brushless (SKU 1200001): US $64.99" in rendered
+        assert "  Color=1:16 Red 2B (SKU 1200002): US $72.50 (out of stock)" in rendered
+
+    def test_sku_pricing_falls_back_to_sku_id_when_sku_paths_missing(self):
+        payload = {
+            "data": {
+                "result": {
+                    "itemId": "1005006367324382",
+                    "PRODUCT_TITLE": {"text": "Plain Cable"},
+                    "SHOP_CARD_PC": {"storeName": "Cable Store"},
+                    "PRICE": {
+                        "targetSkuPriceInfo": {"salePriceString": "$9.99"},
+                        "skuPriceInfoMap": {"999001": {"salePriceString": "$9.99"}},
+                    },
+                }
+            }
+        }
+        data = _extract_product_data(payload)
+        assert data["sku_prices"] == "  SKU 999001: US $9.99"
+        assert "  SKU 999001: US $9.99" in _format_output("1005006367324382", data, None)
+
+    def test_sku_pricing_reads_legacy_sku_module_price_list(self):
+        payload = {
+            "data": {
+                "result": {
+                    "productId": "1005006367324382",
+                    "titleModule": {"subject": "Legacy Sensor"},
+                    "storeModule": {"storeName": "Sensor Store"},
+                    "priceModule": {"formattedPrice": "US $12.50"},
+                    "skuModule": {
+                        "productSKUPropertyList": [
+                            {
+                                "skuPropertyId": 14,
+                                "skuPropertyName": "Color",
+                                "skuPropertyValues": [
+                                    {"propertyValueId": 10, "propertyValueDisplayName": "Standard"},
+                                    {"propertyValueId": 20, "propertyValueDisplayName": "Pro Kit"},
+                                ],
+                            }
+                        ],
+                        "skuPriceList": [
+                            {
+                                "skuId": 55501,
+                                "skuAttr": "14:20#Pro Kit",
+                                "salable": False,
+                                "skuVal": {
+                                    "availQuantity": 0,
+                                    "skuActivityAmount": {"formatedAmount": "US $24.00", "value": 24.0},
+                                },
+                            },
+                            {
+                                "skuId": 55500,
+                                "skuAttr": "14:10#Standard",
+                                "salable": True,
+                                "skuVal": {
+                                    "availQuantity": 12,
+                                    "skuActivityAmount": {"formatedAmount": "US $12.50", "value": 12.5},
+                                },
+                            },
+                        ],
+                    },
+                }
+            }
+        }
+        data = _extract_product_data(payload)
+        assert data["sku_prices"].splitlines() == [
+            "  Color=Standard (SKU 55500): US $12.50",
+            "  Color=Pro Kit (SKU 55501): US $24.00 (out of stock)",
+        ]
+
+    def test_bounded_sku_price_block_rejects_untrusted_suffixes_and_empty_labels(self):
+        product_data = {
+            "title": "RC Truck",
+            "sale_price": "US $50.00",
+            "store_name": "RC Store",
+            "sku_prices": "\n".join(
+                [
+                    "  Color=1:16 Blue (SKU 1): US $50.00",
+                    "  Color=1:16 Red (SKU 2): US $60.00 (out of stock)",
+                    "  Color=Bad1 (SKU 3): US $50.00 extra prose",
+                    "  Color=Bad2 (SKU 4): US $-5.00 (out of stock)",
+                    "  : US $50.00",
+                ]
+            ),
+        }
+        rendered = _format_output("1005006367324382", product_data, None)
+        assert "  Color=1:16 Blue (SKU 1): US $50.00" in rendered
+        assert "  Color=1:16 Red (SKU 2): US $60.00 (out of stock)" in rendered
+        assert "Bad1" not in rendered
+        assert "Bad2" not in rendered
+        assert "\n  : US $50.00" not in rendered
 
     def test_the_sold_count_is_read_from_the_rating_module(self):
         # MTop's PC_RATING carries "4,000+ sold" as otherText; it has no TRADE module.
@@ -245,7 +406,8 @@ class TestExtractProductData:
             ("QUANTITY_PC", "bad"),
             ("TRADE", []),
             ("SHIPPING", {"generalFreightInfo": []}),
-            ("SKU", {"skuProperties": [None, "bad", {"skuPropertyValues": {}}]}),
+            ("SKU", {"skuProperties": [None, "bad", {"skuPropertyValues": {}}], "skuPaths": [None, "bad", {"skuId": {}}]}),
+            ("PRICE_BANNER", {"targetSkuBanner": ["bad"], "atmosphereCode": 123}),
             ("PRODUCT_PROP_PC", {"showedProps": [None, "bad"]}),
         ],
     )
@@ -1252,3 +1414,91 @@ class TestGetProductMTopFailure:
         assert await get_product("1005006367324382", timeout=0) == {
             "error": "timeout must be an integer from 1 to 180."
         }
+
+    @pytest.mark.asyncio
+    async def test_reviews_start_in_parallel_with_mtop_limiter_wait(self):
+        events: list[str] = []
+        reviews_started = asyncio.Event()
+
+        async def slow_limiter_wait():
+            events.append("limiter_start")
+            await reviews_started.wait()
+            events.append("limiter_done")
+
+        async def fast_reviews(*_args, **_kwargs):
+            events.append("reviews_start")
+            reviews_started.set()
+            return REVIEWS
+
+        with (
+            patch("fetchaller.aliexpress.product.aliexpress_limiter.wait", side_effect=slow_limiter_wait),
+            patch("fetchaller.aliexpress.product.fetch_reviews", side_effect=fast_reviews),
+            patch("fetchaller.aliexpress.product._fetch_mtop", AsyncMock(return_value=_extract_product_data(READ_USD))),
+        ):
+            result = await get_product(PRODUCT_ID)
+
+        assert "content" in result
+        assert events.index("reviews_start") < events.index("limiter_done")
+
+    @pytest.mark.asyncio
+    async def test_delisted_product_returns_immediately_without_waiting_for_slow_reviews(self, virtual_clock):
+        with (
+            patch("fetchaller.aliexpress.product.aliexpress_limiter.wait", new_callable=AsyncMock),
+            patch("fetchaller.aliexpress.product._fetch_mtop", AsyncMock(return_value={"_error": "product_not_found"})),
+            patch("fetchaller.aliexpress.product.fetch_reviews", AsyncMock(side_effect=_never_answers)),
+        ):
+            started = time.monotonic()
+            result = await get_product(MISSING_ID, timeout=180)
+            elapsed = time.monotonic() - started
+
+        assert "not found" in result["error"]
+        assert elapsed < 1.0
+
+    @pytest.mark.asyncio
+    async def test_product_uses_locale_scoped_cache_and_skips_partial_reads(self, monkeypatch):
+        from fetchaller.cache.response_cache import ResponseCache
+
+        cache = ResponseCache()
+        mtop = AsyncMock(side_effect=[_extract_product_data(READ_USD), _extract_product_data(READ_USD), _extract_product_data(READ_GBP)])
+        reviews = AsyncMock(side_effect=[{"error": "temporary"}, REVIEWS, REVIEWS])
+
+        with (
+            patch("fetchaller.aliexpress.product.aliexpress_limiter.wait", new_callable=AsyncMock),
+            patch("fetchaller.aliexpress.product._fetch_mtop", mtop),
+            patch("fetchaller.aliexpress.product.fetch_reviews", reviews),
+        ):
+            # 1. Partial read (reviews failed) must NOT be cached.
+            first = await get_product(PRODUCT_ID, cache=cache)
+            assert first.get("partial") is True
+            assert cache.size() == 0
+
+            # 2. Full read populates cache.
+            second = await get_product(PRODUCT_ID, cache=cache)
+            assert "partial" not in second
+            assert mtop.await_count == 2
+            assert cache.size() == 1
+
+            # 3. Repeat lookup for same locale hits cache (0 extra MTop calls).
+            third = await get_product(PRODUCT_ID, cache=cache)
+            assert third == second
+            assert mtop.await_count == 2
+
+            # 4. Locale change misses cache.
+            monkeypatch.setenv("SHOPPING_COUNTRY", "GB")
+            monkeypatch.setenv("SHOPPING_CURRENCY", "GBP")
+            fourth = await get_product(PRODUCT_ID, cache=cache)
+            assert "£0.87" in fourth["content"]
+            assert mtop.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_mtop_traffic_limit_defers_limiter(self):
+        client = AsyncMock()
+        client.request.return_value = {"ret": ["FAIL_SYS_TRAFFIC_LIMIT::busy"], "data": {}}
+        with (
+            patch("fetchaller.aliexpress.product._get_client", return_value=client),
+            patch("fetchaller.aliexpress.product.aliexpress_limiter.defer") as defer_mock,
+        ):
+            result = await _fetch_mtop(PRODUCT_ID)
+
+        assert result == {"_mtop_refused": ["FAIL_SYS_TRAFFIC_LIMIT"]}
+        defer_mock.assert_called_once_with(10.0)

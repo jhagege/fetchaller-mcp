@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import sys
 import threading
 import time
@@ -24,15 +25,16 @@ from ..content.aliexpress import (
     extract_init_data,
     format_search_results,
     is_zero_result,
+    order_search_products_by_price,
     search_product_snapshot,
     unlisted_matches_message,
     valid_search_products,
     zero_result_answer,
     zero_result_matches,
 )
-from ..ratelimit import aliexpress_limiter
+from ..ratelimit import aliexpress_search_limiter
 from ..security.xss import safe_log_text
-from ..shopping_locale import locale_cookies
+from ..shopping_locale import locale_cookies, shopping_locale
 
 
 def _log(msg: str) -> None:
@@ -130,6 +132,7 @@ _SORT_MAP = {
     "price_asc": "price_asc",
     "price_desc": "price_desc",
 }
+_COUNTED_MATCHES_RE = re.compile(r"counted (\d+) matching products")
 
 
 def _build_search_url(
@@ -138,9 +141,16 @@ def _build_search_url(
     sort: str = "default",
     min_price: float | None = None,
     max_price: float | None = None,
+    *,
+    choice_only: bool = False,
+    free_shipping: bool = False,
 ) -> str:
     """Build AliExpress search URL from parameters."""
-    query_slug = quote(query.replace(" ", "-"), safe="-")
+    # Match AliExpress's own /wholesale?SearchText= redirect encoding: a "/" in
+    # a /w/wholesale- slug must be double-encoded as "%252F" because single-
+    # encoded "%2F" is split by the router and redirects to an HTTP 200 404 page.
+    normalized = " ".join(query.split())
+    query_slug = quote(normalized.replace(" ", "-"), safe="-").replace("%2F", "%252F")
     sort_type = _SORT_MAP.get(sort, "default")
     url = f"https://www.aliexpress.com/w/wholesale-{query_slug}.html"
     params: list[tuple[str, object]] = [("page", page)]
@@ -150,18 +160,33 @@ def _build_search_url(
         params.append(("minPrice", min_price))
     if max_price is not None:
         params.append(("maxPrice", max_price))
+    switches: list[str] = []
+    if choice_only:
+        switches.append("filterCode:choice_atm")
+    if free_shipping:
+        switches.append("filterCode:freeshipping")
+    if switches:
+        params.append(("selectedSwitches", ",".join(switches)))
     if params:
         url += "?" + urlencode(params, quote_via=quote)
     return url
 
 
-def _parse_search_html(html: str, query: str, *, price_sorted_band: bool = False) -> dict | None:
+def _parse_search_html(
+    html: str,
+    query: str,
+    *,
+    price_sorted_band: bool = False,
+    local_price_sort: str | None = None,
+    note: str = "",
+) -> dict | None:
     """Extract search results from HTML containing _init_data_.
 
     Returns a formatted content dict, an error dict for a ``zero_result`` page
     that still counts matches, or None if extraction fails.
     ``price_sorted_band`` (sorted by price with a price filter) only selects
-    the advice in that error.
+    the advice in that error. ``local_price_sort`` re-orders the returned page
+    by lowest listed sale price after a ``default``-sort fallback.
     """
     init_data = extract_init_data(html)
     if not init_data:
@@ -195,9 +220,33 @@ def _parse_search_html(html: str, query: str, *, price_sorted_band: bool = False
         _log("embedded item list contained no substantive priced products")
         return None
 
+    if local_price_sort in PRICE_SORT_TYPES:
+        products = order_search_products_by_price(
+            products,
+            descending=local_price_sort == "price_desc",
+        )
+
     _remember_search_products(products)
-    content = format_search_results(products, query, page, total)
+    content = format_search_results(products, query, page, total, note=note)
     return {"content": content}
+
+
+def _fallback_sort_note(sort: str, page: int, error_message: str) -> str:
+    """Build the disclosed header note for a ``default``-sort fallback."""
+    match = _COUNTED_MATCHES_RE.search(error_message)
+    count_phrase = f"while counting {match.group(1)} matches" if match else "while counting unlisted matches"
+    if sort in PRICE_SORT_TYPES:
+        direction = "highest" if sort == "price_desc" else "lowest"
+        return (
+            f'AliExpress returned no listings for sort "{sort}" with a price filter '
+            f'({count_phrase}), so this is page {page} in "default" sort, '
+            f"re-ordered locally by listed price ({direction} first). "
+            "Other pages may hold cheaper or dearer offers."
+        )
+    return (
+        f'AliExpress returned no listings for sort "{sort}" with a price filter '
+        f'({count_phrase}), so this is page {page} in "default" sort.'
+    )
 
 
 async def search_aliexpress(
@@ -206,6 +255,8 @@ async def search_aliexpress(
     sort: str = "default",
     min_price: float | None = None,
     max_price: float | None = None,
+    choice_only: bool = False,
+    free_shipping: bool = False,
     timeout: int = 180,
     cache=None,
     config=None,
@@ -223,6 +274,8 @@ async def search_aliexpress(
         sort: Sort order (default, orders, price_asc, price_desc).
         min_price: Minimum price filter.
         max_price: Maximum price filter.
+        choice_only: Limit results to AliExpress Choice listings.
+        free_shipping: Limit results to listings with free shipping.
         timeout: End-to-end request and browser-challenge timeout in seconds.
         cache: ResponseCache instance.
         config: Config instance.
@@ -241,31 +294,67 @@ async def search_aliexpress(
     if not browser_solver:
         return {"error": "AliExpress search requires a browser solver (not available). Install wafer-py[browser]."}
 
+    requested_url = _build_search_url(
+        query,
+        page,
+        sort,
+        min_price,
+        max_price,
+        choice_only=choice_only,
+        free_shipping=free_shipping,
+    )
+    country, currency = shopping_locale()
+    cache_key = f"{requested_url}&__locale={country}_{currency}"
+    if cache is not None:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return {"content": cached.content}
+
     deadline = time.monotonic() + timeout
+    has_price_band = min_price is not None or max_price is not None
+    sort_type = _SORT_MAP.get(sort, "default")
+    price_sorted_band = sort_type in PRICE_SORT_TYPES and has_price_band
     try:
         async with asyncio.timeout(timeout):
-            # Domain-level rate limiting (shared with aliexpress product).
-            # Lock contention, spacing, and Retry-After deferral consume the
-            # same advertised end-to-end budget as fetch and challenge solve.
-            await aliexpress_limiter.wait(extra_delay=2.0)
+            async def fetch_search_page(target_sort: str):
+                # Dedicated search host limiter (www.aliexpress.com), separate
+                # from acs.aliexpress.com MTop product reads so searches and
+                # product fetches run in parallel.
+                await aliexpress_search_limiter.wait()
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError
-            url = _build_search_url(query, page, sort, min_price, max_price)
-            session = await _get_session(browser_solver)
-            # Re-pinned on every search: wafer >= 0.7.11 carries the pin into
-            # browser solves and renders, but a fingerprint rotation or session
-            # retirement on this shared session starts an empty jar.
-            for cookie in locale_cookies(url):
-                session.add_cookie(cookie, url)
-            resp = await session.get(
-                url,
-                headers={"Referer": "https://www.aliexpress.com/"},
-                timeout=remaining,
-            )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                url = (
+                    requested_url
+                    if target_sort == sort
+                    else _build_search_url(
+                        query,
+                        page,
+                        target_sort,
+                        min_price,
+                        max_price,
+                        choice_only=choice_only,
+                        free_shipping=free_shipping,
+                    )
+                )
+                session = await _get_session(browser_solver)
+                # Re-pinned on every search: wafer >= 0.7.11 carries the pin into
+                # browser solves and renders, but a fingerprint rotation or session
+                # retirement on this shared session starts an empty jar.
+                for cookie in locale_cookies(url):
+                    session.add_cookie(cookie, url)
+                return await session.get(
+                    url,
+                    headers={"Referer": "https://www.aliexpress.com/"},
+                    timeout=remaining,
+                )
+
+            resp = await fetch_search_page(sort)
 
             if resp.status_code >= 400:
+                if resp.status_code == 429:
+                    aliexpress_search_limiter.defer(15.0)
                 _log(f"HTTP {resp.status_code} for search request")
                 return {"error": f"AliExpress search returned HTTP {resp.status_code}"}
 
@@ -275,18 +364,61 @@ async def search_aliexpress(
                     _parse_search_html,
                     html,
                     query,
-                    price_sorted_band=_SORT_MAP.get(sort) in PRICE_SORT_TYPES
-                    and (min_price is not None or max_price is not None),
+                    price_sorted_band=price_sorted_band,
                 )
             )
             if result:
+                # AliExpress frequently answers zero_result (while counting
+                # matches) to price-sorted or order-sorted queries combined with
+                # min_price/max_price, whereas sort="default" lists the matches.
+                # Fall back once to "default", disclose it, and re-order locally
+                # when a price sort was requested.
+                if "error" in result and has_price_band and sort_type != "default":
+                    if deadline - time.monotonic() > 0:
+                        _log(f'retrying unlisted-matches zero_result with sort="default" (was "{sort}")')
+                        fallback_note = _fallback_sort_note(sort, page, result["error"])
+                        local_sort = sort_type if sort_type in PRICE_SORT_TYPES else None
+                        try:
+                            fallback_resp = await fetch_search_page("default")
+                            if fallback_resp.status_code == 429:
+                                aliexpress_search_limiter.defer(15.0)
+                            elif fallback_resp.status_code < 400:
+                                fallback_html = await asyncio.to_thread(lambda: fallback_resp.text)
+                                fallback_result = await asyncio.to_thread(
+                                    partial(
+                                        _parse_search_html,
+                                        fallback_html,
+                                        query,
+                                        price_sorted_band=False,
+                                        local_price_sort=local_sort,
+                                        note=fallback_note,
+                                    )
+                                )
+                                if (
+                                    fallback_result
+                                    and "content" in fallback_result
+                                    and "https://www.aliexpress.com/item/" in fallback_result["content"]
+                                ):
+                                    if cache is not None:
+                                        cache.set(cache_key, fallback_result["content"], "text/plain")
+                                    return fallback_result
+                        except (TimeoutError, wafer.WaferError) as exc:
+                            _log(f"default-sort fallback failed ({type(exc).__name__}); returning original answer")
+                if cache is not None and "content" in result:
+                    cache.set(cache_key, result["content"], "text/plain")
                 return result
 
-            # _init_data_ not found — page might be a challenge page or empty
+            # _init_data_ not found — page might be a challenge page, soft 404, or empty
             if "_____tmd_____" in html:
+                aliexpress_search_limiter.defer(15.0)
                 _log("TMD punish page in response (challenge not solved)")
                 return {"error": "AliExpress search blocked by TMD bot protection."}
+            final_url = str(getattr(resp, "url", "") or "")
+            if "/s/error/404" in final_url:
+                _log(f"search redirected to AliExpress error page ({len(html)} chars)")
+                return {"error": "AliExpress search redirected to its 404 error page."}
     except wafer.ChallengeDetected as e:
+        aliexpress_search_limiter.defer(15.0)
         _log(f"challenge not solved: {e.challenge_type}")
         return {"error": f"AliExpress search blocked by {e.challenge_type} bot protection."}
     except wafer.WaferError as e:

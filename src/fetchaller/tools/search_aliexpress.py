@@ -9,6 +9,8 @@ async def search_aliexpress_tool(
     sort: str = "default",
     min_price: float | None = None,
     max_price: float | None = None,
+    choice_only: bool = False,
+    free_shipping: bool = False,
     timeout: int = 180,
     cache=None,
     config=None,
@@ -22,6 +24,8 @@ async def search_aliexpress_tool(
         sort: Sort order (default, orders, price_asc, price_desc).
         min_price: Minimum price filter.
         max_price: Maximum price filter.
+        choice_only: Limit results to AliExpress Choice listings.
+        free_shipping: Limit results to listings with free shipping.
         timeout: End-to-end timeout in seconds.
         cache: ResponseCache instance.
         config: Config instance.
@@ -36,6 +40,8 @@ async def search_aliexpress_tool(
         sort=sort,
         min_price=min_price,
         max_price=max_price,
+        choice_only=choice_only,
+        free_shipping=free_shipping,
         timeout=timeout,
         cache=cache,
         config=config,

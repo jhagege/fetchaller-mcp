@@ -642,6 +642,8 @@ _TOOL_ARGUMENTS: dict[str, set[str]] = {
         "sort",
         "min_price",
         "max_price",
+        "choice_only",
+        "free_shipping",
         "timeout",
     },
     "get_alibaba_product": {"product_id", "timeout"},
@@ -1054,7 +1056,7 @@ _TOOL_INTEGER_RANGES = {
 # Python-truthy, so writing "false" turned the filter ON; `0`, `[]` and `None`
 # were accepted and turned it OFF. Every one of those silently inverted or
 # ignored the caller's intent against the published contract.
-_BOOLEAN_ARGS = frozenset(['easy_apply', 'exclude_various_locations', 'include_remote', 'raw', 'remote_only', 'strict_location', 'strict_title', 'under_10_applicants'])
+_BOOLEAN_ARGS = frozenset(['choice_only', 'easy_apply', 'exclude_various_locations', 'free_shipping', 'include_remote', 'raw', 'remote_only', 'strict_location', 'strict_title', 'under_10_applicants'])
 
 
 def _validate_tool_arguments(tool_name: str, arguments: object) -> str | None:
@@ -1666,6 +1668,16 @@ def create_server(
                             "type": "number",
                             "minimum": 0,
                             "description": "Maximum price filter",
+                        },
+                        "choice_only": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Limit results to AliExpress Choice listings",
+                        },
+                        "free_shipping": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Limit results to listings with free shipping",
                         },
                         "timeout": {
                             "type": "integer",
@@ -3067,6 +3079,8 @@ def create_server(
                     sort=arguments.get("sort", "default"),
                     min_price=arguments.get("min_price"),
                     max_price=arguments.get("max_price"),
+                    choice_only=arguments.get("choice_only", False),
+                    free_shipping=arguments.get("free_shipping", False),
                     timeout=arguments.get("timeout", 180),
                     cache=cache,
                     config=config,

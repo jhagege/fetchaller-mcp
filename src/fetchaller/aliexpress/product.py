@@ -34,8 +34,14 @@ _MAX_REVIEW_CHARS = 200
 _MAX_VARIANTS = 20
 _MAX_VARIANT_VALUES = 20
 _MAX_SPECS = 40
-_MAX_SKU_PRICES = 20
+_MAX_SKU_PRICES = 30
+_MAX_SKU_LOOKUP_VALUES = 200
+_MAX_SKU_PATHS = 200
 _MAX_REVIEWS = 5
+_SKU_OOS_SUFFIX = " (out of stock)"
+_HTML_TAG_RE = re.compile(r"<[^>]{0,500}>")
+_NEW_SHOPPER_SAVE_RE = re.compile(r"\bsave\s+(.{1,64})$", re.IGNORECASE)
+_PRICE_NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 _MAX_OUTPUT_CHARS = 100_000
 _OUTPUT_OMISSION_MARKER = (
     "[Additional AliExpress product fields omitted to enforce the output limit.]"
@@ -254,14 +260,225 @@ def _bounded_sku_price_block(value: object) -> str:
         return ""
     lines: list[str] = []
     for line in value.splitlines()[:_MAX_SKU_PRICES]:
-        _, separator, price = line.partition(":")
+        label, separator, price_tail = line.rpartition(":")
+        price_text = price_tail.strip()
+        if price_text.endswith(_SKU_OOS_SUFFIX):
+            price_text = price_text.removesuffix(_SKU_OOS_SUFFIX).strip()
         if (
             separator
+            and label.strip()
             and len(line) <= _MAX_DETAIL_LINE_CHARS
-            and has_positive_price(price.strip(), require_currency=True)
+            and has_positive_price(price_text, require_currency=True)
         ):
             lines.append(line)
     return "\n".join(lines)
+
+
+def _price_sort_value(price_text: str) -> float:
+    """First finite numeric amount in a formatted price, or inf if unreadable."""
+    match = _PRICE_NUMBER_RE.search(price_text)
+    if match is None:
+        return float("inf")
+    try:
+        value = float(match.group(0).replace(",", ""))
+    except ValueError:
+        return float("inf")
+    return value if math.isfinite(value) else float("inf")
+
+
+def _extract_mtop_new_shopper_deal(data: dict) -> tuple[bool, str]:
+    """Whether MTop's PRICE_BANNER marks the price as a new-shopper welcome deal."""
+    banner_mod = _as_dict(data.get("PRICE_BANNER"))
+    if not banner_mod:
+        return False, ""
+    target_banner = _as_dict(banner_mod.get("targetSkuBanner"))
+    atm_code = _bounded_scalar(
+        target_banner.get("atmosphereCode") or banner_mod.get("atmosphereCode"),
+        128,
+    )
+    atm_lower = atm_code.lower()
+    if "new_user" not in atm_lower and "welcomedeal" not in atm_lower:
+        return False, ""
+    raw_text = target_banner.get("supplementaryText")
+    if not isinstance(raw_text, str) or len(raw_text) > 1_000:
+        return True, ""
+    plain = " ".join(_HTML_TAG_RE.sub(" ", raw_text).split())
+    match = _NEW_SHOPPER_SAVE_RE.search(plain)
+    if match:
+        amount = _bounded_scalar(match.group(1), 64)
+        if has_positive_price(amount, require_currency=True):
+            return True, _display_price(amount)
+    return True, ""
+
+
+def _parse_sku_properties(
+    sku_mod: dict,
+) -> tuple[list[str], int, list[str], dict[str, str], dict[tuple[str, str], str]]:
+    """Parse SKU properties into rendered variant lines and a bounded ID lookup."""
+    props = _first_list(
+        sku_mod.get("skuProperties"),
+        sku_mod.get("productSKUPropertyList"),
+    )
+    variants: list[str] = []
+    variants_more = max(len(props) - _MAX_VARIANTS, 0) if props else 0
+    prop_order: list[str] = []
+    prop_names: dict[str, str] = {}
+    value_names: dict[tuple[str, str], str] = {}
+
+    for prop in props[:_MAX_VARIANTS]:
+        if not isinstance(prop, dict):
+            continue
+        prop_id = _bounded_scalar(prop.get("skuPropertyId"), 64)
+        name = _bounded_scalar(prop.get("skuPropertyName"), 128)
+        if prop_id:
+            if prop_id not in prop_names:
+                prop_order.append(prop_id)
+            if name:
+                prop_names[prop_id] = name
+
+        values = _as_list(prop.get("skuPropertyValues"))
+        hidden_values = max(len(values) - _MAX_VARIANT_VALUES, 0)
+        val_names: list[str] = []
+        for idx, value in enumerate(values[:_MAX_SKU_LOOKUP_VALUES]):
+            if not isinstance(value, dict):
+                continue
+            value_name = _bounded_scalar(
+                value.get("propertyValueDisplayName")
+                or value.get("propertyValueDefinitionName")
+                or value.get("propertyValueName"),
+                256,
+            )
+            if idx < _MAX_VARIANT_VALUES and value_name:
+                val_names.append(value_name)
+            if prop_id and value_name:
+                raw_val_id = value.get("propertyValueIdLong")
+                if raw_val_id is None:
+                    raw_val_id = value.get("propertyValueId")
+                val_id = _bounded_scalar(raw_val_id, 64)
+                if val_id:
+                    value_names[(prop_id, val_id)] = value_name
+        if name and val_names:
+            shown_values = ", ".join(val_names)
+            if hidden_values:
+                shown_values += f", +{hidden_values} more"
+            line = f"  {name}: {shown_values}"
+            if len(line) <= _MAX_DETAIL_LINE_CHARS and _has_letters(line):
+                variants.append(line)
+
+    return variants, variants_more, prop_order, prop_names, value_names
+
+
+def _resolve_sku_label(
+    entry: dict,
+    prop_order: list[str],
+    prop_names: dict[str, str],
+    value_names: dict[tuple[str, str], str],
+) -> str:
+    """Resolve one skuPaths / skuPriceList entry to a compact human label."""
+    attr_fallbacks: dict[tuple[str, str], str] = {}
+    attr_pairs: list[tuple[str, str]] = []
+    sku_attr = entry.get("skuAttr")
+    if isinstance(sku_attr, str) and len(sku_attr) <= 2_048:
+        for segment in sku_attr.split(";")[:_MAX_VARIANTS]:
+            pair, _, custom = segment.partition("#")
+            prop_id, sep, val_id = pair.partition(":")
+            prop_id = _bounded_scalar(prop_id, 64)
+            val_id = _bounded_scalar(val_id, 64)
+            if sep and prop_id and val_id:
+                attr_pairs.append((prop_id, val_id))
+                custom_text = _bounded_scalar(custom, 256)
+                if custom_text:
+                    attr_fallbacks[(prop_id, val_id)] = custom_text
+
+    # Prefer ``path`` (pure numeric propId:valId pairs) when present so a ";"
+    # inside a custom display name in ``skuAttr`` cannot split a segment.
+    pairs: list[tuple[str, str]] = []
+    path = entry.get("path")
+    if isinstance(path, str) and len(path) <= 2_048:
+        for segment in path.split(";")[:_MAX_VARIANTS]:
+            prop_id, sep, val_id = segment.partition(":")
+            prop_id = _bounded_scalar(prop_id, 64)
+            val_id = _bounded_scalar(val_id, 64)
+            if sep and prop_id and val_id:
+                pairs.append((prop_id, val_id))
+    if not pairs:
+        pairs = attr_pairs
+    if not pairs:
+        return ""
+
+    order_index = {pid: index for index, pid in enumerate(prop_order)}
+    resolved: list[tuple[int, int, str]] = []
+    for pos, (prop_id, val_id) in enumerate(pairs):
+        val_name = value_names.get((prop_id, val_id)) or attr_fallbacks.get((prop_id, val_id), "")
+        if not val_name:
+            continue
+        prop_name = prop_names.get(prop_id, "")
+        part = f"{prop_name}={val_name}" if prop_name else val_name
+        resolved.append((order_index.get(prop_id, len(prop_order)), pos, part))
+
+    if not resolved:
+        return ""
+    resolved.sort(key=lambda item: (item[0], item[1]))
+    label = ", ".join(part for _, _, part in resolved)
+    return label if len(label) <= _MAX_DETAIL_LINE_CHARS else ""
+
+
+def _is_zero_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == 0
+
+
+def _extract_sku_metadata(
+    sku_mod: dict,
+    qty_mod: dict,
+    prop_order: list[str],
+    prop_names: dict[str, str],
+    value_names: dict[tuple[str, str], str],
+) -> tuple[dict[str, tuple[str, bool]], dict[str, str]]:
+    """Map SKU IDs to ``(variant_label, out_of_stock)`` and legacy ``skuVal`` prices."""
+    all_sku_qty = _as_dict(qty_mod.get("allSkuQuantityView"))
+    entries = _first_list(sku_mod.get("skuPaths"), sku_mod.get("skuPriceList"))
+    meta: dict[str, tuple[str, bool]] = {}
+    legacy_prices: dict[str, str] = {}
+
+    for entry in entries[:_MAX_SKU_PATHS]:
+        if not isinstance(entry, dict):
+            continue
+        raw_sku_id = entry.get("skuIdStr")
+        if raw_sku_id is None:
+            raw_sku_id = entry.get("skuId")
+        sku_id = _bounded_scalar(raw_sku_id, 64)
+        if not sku_id:
+            continue
+
+        label = _resolve_sku_label(entry, prop_order, prop_names, value_names)
+        sku_val = _as_dict(entry.get("skuVal"))
+        qty_view = _as_dict(all_sku_qty.get(sku_id))
+        out_of_stock = (
+            entry.get("salable") is False
+            or _is_zero_int(entry.get("skuStock"))
+            or _is_zero_int(sku_val.get("availQuantity"))
+            or _is_zero_int(qty_view.get("maxBuyCount"))
+        )
+        meta[sku_id] = (label, out_of_stock)
+
+        if sku_val:
+            legacy_price = _normalized_mtop_price(
+                sku_val.get("skuActivityAmount"),
+                sku_val.get("skuAmount"),
+                raw_value=sku_val.get("actSkuCalPrice") or sku_val.get("skuCalPrice"),
+            )
+            if has_positive_price(legacy_price, require_currency=True):
+                legacy_prices[sku_id] = legacy_price
+
+    # Fall back to QUANTITY_PC.allSkuQuantityView if skuPaths omitted an entry.
+    for sku_id_raw, qty_view in list(all_sku_qty.items())[:_MAX_SKU_PATHS]:
+        if not isinstance(qty_view, dict):
+            continue
+        sku_id = _bounded_scalar(sku_id_raw, 64)
+        if sku_id and sku_id not in meta and _is_zero_int(qty_view.get("maxBuyCount")):
+            meta[sku_id] = ("", True)
+
+    return meta, legacy_prices
 
 
 def _format_rating_breakdown(stats: dict) -> str:
@@ -338,6 +555,8 @@ def _extract_product_data(result: dict) -> dict:
         "sale_price": "",
         "original_price": "",
         "discount": "",
+        "new_shopper_price": False,
+        "new_shopper_saving": "",
         "sku_prices": "",
         "rating": "",
         "review_count": "",
@@ -412,12 +631,42 @@ def _extract_product_data(result: dict) -> dict:
     info["discount"] = _bounded_percent(
         target.get("discount") or price_mod.get("discount")
     )
+    new_shopper, new_shopper_saving = _extract_mtop_new_shopper_deal(data)
+    info["new_shopper_price"] = new_shopper
+    info["new_shopper_saving"] = new_shopper_saving
 
-    # SKU pricing map
-    sku_map = price_mod.get("skuPriceInfoMap", {})
-    if isinstance(sku_map, dict):
-        sku_prices = []
-        for sku_id, sku_info in list(sku_map.items())[:_MAX_SKU_PRICES]:
+    # Quantity
+    qty_mod = _first_dict(data.get("QUANTITY_PC"), data.get("quantityModule"))
+    info["stock"] = _bounded_count(qty_mod.get("totalAvailableInventory"))
+
+    # Variants (SKU properties) — parsed before SKU pricing so each SKU ID can
+    # be paired with its human-readable variant label and availability.
+    sku_mod = _first_dict(data.get("SKU"), data.get("skuModule"))
+    variants, variants_more, prop_order, prop_names, value_names = _parse_sku_properties(
+        sku_mod
+    )
+    if variants:
+        info["variants"] = "\n".join(variants)
+    if variants_more:
+        info["variants_more"] = variants_more
+
+    sku_meta, legacy_sku_prices = _extract_sku_metadata(
+        sku_mod,
+        qty_mod,
+        prop_order,
+        prop_names,
+        value_names,
+    )
+
+    # SKU pricing map (paired with variant names and availability, in-stock and
+    # cheapest first so capped listings keep the buyable options at the top).
+    sku_map = _first_dict(
+        price_mod.get("skuPriceInfoMap"),
+        price_mod.get("skuIdStrPriceInfoMap"),
+    )
+    priced_skus: list[tuple[int, float, int, str]] = []
+    if sku_map:
+        for idx, (sku_id, sku_info) in enumerate(list(sku_map.items())[:_MAX_SKU_PATHS]):
             if not isinstance(sku_info, dict):
                 continue
             sku_id_text = _bounded_scalar(sku_id, 64)
@@ -425,13 +674,37 @@ def _extract_product_data(result: dict) -> dict:
                 sku_info.get("salePriceString"),
                 raw_value=sku_info.get("salePrice"),
             )
-            if (
-                sku_id_text
-                and has_positive_price(sp, require_currency=True)
-            ):
-                sku_prices.append(f"  SKU {sku_id_text}: {sp}")
-        info["sku_prices"] = "\n".join(sku_prices)
-        info["sku_prices_more"] = max(len(sku_map) - _MAX_SKU_PRICES, 0)
+            if not sku_id_text or not has_positive_price(sp, require_currency=True):
+                continue
+            label, out_of_stock = sku_meta.get(sku_id_text, ("", False))
+            suffix = _SKU_OOS_SUFFIX if out_of_stock else ""
+            if label:
+                line = f"  {label} (SKU {sku_id_text}): {sp}{suffix}"
+                if len(line) > _MAX_DETAIL_LINE_CHARS:
+                    line = f"  SKU {sku_id_text}: {sp}{suffix}"
+            else:
+                line = f"  SKU {sku_id_text}: {sp}{suffix}"
+            if len(line) <= _MAX_DETAIL_LINE_CHARS:
+                priced_skus.append((1 if out_of_stock else 0, _price_sort_value(sp), idx, line))
+    elif legacy_sku_prices:
+        for idx, (sku_id_text, sp) in enumerate(list(legacy_sku_prices.items())[:_MAX_SKU_PATHS]):
+            label, out_of_stock = sku_meta.get(sku_id_text, ("", False))
+            suffix = _SKU_OOS_SUFFIX if out_of_stock else ""
+            if label:
+                line = f"  {label} (SKU {sku_id_text}): {sp}{suffix}"
+                if len(line) > _MAX_DETAIL_LINE_CHARS:
+                    line = f"  SKU {sku_id_text}: {sp}{suffix}"
+            else:
+                line = f"  SKU {sku_id_text}: {sp}{suffix}"
+            if len(line) <= _MAX_DETAIL_LINE_CHARS:
+                priced_skus.append((1 if out_of_stock else 0, _price_sort_value(sp), idx, line))
+
+    if priced_skus:
+        priced_skus.sort(key=lambda item: (item[0], item[1], item[2]))
+        info["sku_prices"] = "\n".join(line for _, _, _, line in priced_skus[:_MAX_SKU_PRICES])
+        raw_count = len(sku_map) if sku_map else len(legacy_sku_prices)
+        total_skus = raw_count if raw_count > _MAX_SKU_PATHS else len(priced_skus)
+        info["sku_prices_more"] = max(total_skus - _MAX_SKU_PRICES, 0)
 
     # Rating
     rating_mod = _first_dict(data.get("PC_RATING"), data.get("titleModule"))
@@ -454,10 +727,6 @@ def _extract_product_data(result: dict) -> dict:
         store_mod.get("sellerPositiveRate")
         or store_mod.get("positiveRate")
     )
-
-    # Quantity
-    qty_mod = _first_dict(data.get("QUANTITY_PC"), data.get("quantityModule"))
-    info["stock"] = _bounded_count(qty_mod.get("totalAvailableInventory"))
 
     # Trade/orders. pdp.pc.query has no TRADE module: its sold count is the
     # rating module's "4,000+ sold" (2026-12-10).
@@ -514,42 +783,6 @@ def _extract_product_data(result: dict) -> dict:
             integral=True,
             minimum_exclusive=True,
         )
-
-    # Variants (SKU properties)
-    sku_mod = _first_dict(data.get("SKU"), data.get("skuModule"))
-    props = _first_list(
-        sku_mod.get("skuProperties"),
-        sku_mod.get("productSKUPropertyList"),
-    )
-    if props:
-        variants = []
-        info["variants_more"] = max(len(props) - _MAX_VARIANTS, 0)
-        for prop in props[:_MAX_VARIANTS]:
-            if not isinstance(prop, dict):
-                continue
-            name = _bounded_scalar(prop.get("skuPropertyName"), 128)
-            values = _as_list(prop.get("skuPropertyValues"))
-            hidden_values = max(len(values) - _MAX_VARIANT_VALUES, 0)
-            val_names = [
-                value_name
-                for value in values[:_MAX_VARIANT_VALUES]
-                if isinstance(value, dict)
-                and (
-                    value_name := _bounded_scalar(
-                        value.get("propertyValueDisplayName")
-                        or value.get("propertyValueName"),
-                        256,
-                    )
-                )
-            ]
-            if name and val_names:
-                shown_values = ", ".join(val_names)
-                if hidden_values:
-                    shown_values += f", +{hidden_values} more"
-                line = f"  {name}: {shown_values}"
-                if len(line) <= _MAX_DETAIL_LINE_CHARS and _has_letters(line):
-                    variants.append(line)
-        info["variants"] = "\n".join(variants)
 
     # Specifications
     spec_mod = _first_dict(
@@ -1183,8 +1416,9 @@ async def _fetch_mtop(
             _log(f"MTop {api_name} failed ({', '.join(codes[:3])[:120] or 'no ret code'})")
             last_codes = codes[:3]
             if "FAIL_SYS_TRAFFIC_LIMIT" in codes:
-                # MTop's rate limit covers every API on the host: asking the
-                # next one at once only adds to it.
+                # MTop's rate limit covers every API on the host: back off the
+                # MTop limiter so concurrent reads pause instead of piling on.
+                aliexpress_limiter.defer(10.0)
                 break
         except TimeoutError:
             raise
@@ -1251,32 +1485,62 @@ async def get_product(
     if not pid:
         return {"error": f"Could not extract product ID from: {product_id}"}
 
-    # Domain-level rate limiting (shared with aliexpress search).
-    # No extra_delay → 3.0s base interval between product fetches.
-    # Reviews (feedback.aliexpress.com) are exempt — different service.
+    country, currency = _mtop_locale()
+    cache_key = f"https://www.aliexpress.com/item/{pid}.html?__locale={country}_{currency}"
+    if cache is not None:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return {"content": cached.content}
+
+    # Check the deadline before creating any coroutine so an expired deadline
+    # starts nothing. Start reviews immediately — feedback.aliexpress.com is an
+    # independent service with no rate limit, so parallel product reads overlap
+    # review fetches with MTop's pacing queue instead of stalling them behind it.
     try:
-        left = remaining()  # before the limiter's coroutine exists, so an expired deadline leaves none unawaited
-        await asyncio.wait_for(aliexpress_limiter.wait(), timeout=left)
+        left = remaining()
     except TimeoutError:
         return {"error": "AliExpress product retrieval timed out."}
 
-    # Fetch MTop and reviews in parallel
+    reviews_task = asyncio.create_task(fetch_reviews(pid, timeout=min(left, 15.0)))
+
+    try:
+        await asyncio.wait_for(aliexpress_limiter.wait(), timeout=remaining())
+    except TimeoutError:
+        cancel_and_detach(reviews_task)
+        return {"error": "AliExpress product retrieval timed out."}
+    except asyncio.CancelledError:
+        cancel_and_detach(reviews_task)
+        raise
+
     mtop_task = asyncio.create_task(
         _fetch_mtop(pid, browser_solver=browser_solver, deadline=deadline)
     )
-    try:
-        reviews_timeout = remaining()
-    except TimeoutError:
-        cancel_and_detach(mtop_task)
-        return {"error": "AliExpress product retrieval timed out."}
-    reviews_task = asyncio.create_task(fetch_reviews(pid, timeout=reviews_timeout))
 
     try:
         done, pending = await asyncio.wait(
             {mtop_task, reviews_task},
             timeout=remaining(),
+            return_when=asyncio.FIRST_COMPLETED,
         )
-    except TimeoutError:  # the deadline passed while the two were being started
+        # If MTop already confirmed the item is delisted, skip waiting for reviews.
+        if mtop_task in done and pending:
+            try:
+                early = mtop_task.result()
+            except BaseException:
+                early = None
+            if isinstance(early, dict) and early.get("_error") == "product_not_found":
+                cancel_and_detach(reviews_task)
+                return {"error": f"Product {pid} not found (delisted or unavailable)."}
+        if pending:
+            wait_limit = remaining()
+            if pending == {reviews_task}:
+                wait_limit = min(wait_limit, 15.0)
+            more_done, pending = await asyncio.wait(
+                pending,
+                timeout=wait_limit,
+            )
+            done |= more_done
+    except TimeoutError:  # the deadline passed while waiting
         cancel_and_detach(mtop_task, reviews_task)
         return {"error": "AliExpress product retrieval timed out."}
     except asyncio.CancelledError:
@@ -1318,6 +1582,8 @@ async def get_product(
     # MTop succeeded — format structured data + reviews
     if _has_useful_product_data(product_data, expected_product_id=pid):
         content = _format_output(pid, product_data, reviews_data)
+        if cache is not None and not partial:
+            cache.set(cache_key, content, "text/plain")
         return {"content": content, **partial}
 
     refusal = {

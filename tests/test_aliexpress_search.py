@@ -197,7 +197,7 @@ class TestProductSearchSnapshots:
         assert '"formattedPrice": "￡3.30"' in json.dumps(BIG_SALE["prices"], ensure_ascii=False)
         assert "￡" not in content
         assert "2. Free Shipping 24G HLK-LD2450 Sensing Distance 8M" in content
-        assert "   Price: £3.30 -26%\n   ★4.9 | 5K+ sold\n" in content
+        assert "   Price: £3.30 -26%\n   ★4.9 | 5K+ sold | Choice\n" in content
         # The retained snapshot carries the same standard sign, and no new-shopper flag.
         snapshot = get_recent_product_snapshot(BIG_SALE["productId"])
         assert (snapshot["sale_price"], snapshot["original_price"], snapshot["new_shopper_price"]) == ("£3.30", "", False)
@@ -206,7 +206,7 @@ class TestProductSearchSnapshots:
         # A first-order price, with only selling-point tags saying so.
         content = _parse_search_html(LD2450, "ld2450")["content"]
 
-        assert "   Price: £0.99 -74% (new-shopper price, £2.94 off)\n   ★4.8 | 4K+ sold\n" in content
+        assert "   Price: £0.99 -74% (new-shopper price, £2.94 off)\n   ★4.8 | 4K+ sold | Choice | Free shipping\n" in content
         assert content.count("new-shopper") == 1
 
     @pytest.mark.parametrize(
@@ -349,7 +349,7 @@ class TestFormatProduct:
             "3. Human Presence Sensor LD2410C 24GHz Sensor Module Human Presence Radar Sensor Module FMCW LD2410 "
             "Millimeter Wave Radar Sensor Module\n"
             "   Price: £3.99\n"
-            "   ★4.6 | 626 sold\n"
+            "   ★4.6 | 626 sold | Choice | Free shipping\n"
             "   https://www.aliexpress.com/item/1005006153951413.html"
         )
 
@@ -527,6 +527,44 @@ class TestBuildSearchUrl:
         assert query["maxPrice"] == ["2e+20"]
         assert "1e%2B20" in url
 
+    def test_slash_in_query_is_double_encoded_for_aliexpress_router(self):
+        # AliExpress's /w/wholesale- router 302-redirects single-encoded %2F to
+        # /s/error/404 (HTTP 200); its own /wholesale?SearchText= double-encodes
+        # "/" to "%252F" while single-encoding other special characters.
+        assert (
+            _build_search_url("1/16 brushless RC car")
+            == "https://www.aliexpress.com/w/wholesale-1%252F16-brushless-RC-car.html?page=1"
+        )
+        assert (
+            _build_search_url("1/16 100% USB+C A&B")
+            == "https://www.aliexpress.com/w/wholesale-1%252F16-100%25-USB%2BC-A%26B.html?page=1"
+        )
+
+    def test_extra_whitespace_is_collapsed_in_slug(self):
+        assert (
+            _build_search_url("  1/18   RC  truck  ")
+            == "https://www.aliexpress.com/w/wholesale-1%252F18-RC-truck.html?page=1"
+        )
+
+    def test_extract_search_products_decodes_double_encoded_slash_slug(self):
+        content = extract_search_products(
+            LD2450,
+            "https://www.aliexpress.com/w/wholesale-1%252F16-ld2450.html?page=1",
+        )
+        assert content is not None
+        assert content.startswith('Search: "1/16 ld2450" | page 1 | 471 results')
+
+    def test_choice_and_free_shipping_switches_are_encoded(self):
+        choice_url = _build_search_url("mjx 16212", choice_only=True)
+        free_url = _build_search_url("mjx 16212", free_shipping=True)
+        both_url = _build_search_url("mjx 16212", choice_only=True, free_shipping=True)
+
+        assert parse_qs(urlparse(choice_url).query)["selectedSwitches"] == ["filterCode:choice_atm"]
+        assert parse_qs(urlparse(free_url).query)["selectedSwitches"] == ["filterCode:freeshipping"]
+        assert parse_qs(urlparse(both_url).query)["selectedSwitches"] == [
+            "filterCode:choice_atm,filterCode:freeshipping"
+        ]
+
 
 class TestParseSearchHtml:
     """_init_data_ extraction helper."""
@@ -635,11 +673,12 @@ class TestParseSearchHtml:
 
 
 class _Recorded:
-    """A recorded answer: its status and body."""
+    """A recorded answer: its status, body, and optional final URL."""
 
-    def __init__(self, text: str = "", status: int = 200):
+    def __init__(self, text: str = "", status: int = 200, url: str = ""):
         self.status_code = status
         self.text = text
+        self.url = url
 
 
 class TestSearchAliexpress:
@@ -654,7 +693,7 @@ class TestSearchAliexpress:
 
     @pytest.fixture(autouse=True)
     def _skip_rate_limit(self):
-        with patch("fetchaller.aliexpress.search.aliexpress_limiter.wait", new_callable=AsyncMock):
+        with patch("fetchaller.aliexpress.search.aliexpress_search_limiter.wait", new_callable=AsyncMock):
             yield
 
     @staticmethod
@@ -662,6 +701,8 @@ class TestSearchAliexpress:
         session = AsyncMock()
         session.add_cookie = MagicMock()
         if isinstance(answer, BaseException):
+            session.get = AsyncMock(side_effect=answer)
+        elif isinstance(answer, list):
             session.get = AsyncMock(side_effect=answer)
         else:
             session.get = AsyncMock(return_value=answer)
@@ -701,7 +742,7 @@ class TestSearchAliexpress:
         assert url == LD2450_URL
 
     @pytest.mark.asyncio
-    async def test_zero_result_counting_matches_is_an_error(self, gbp):
+    async def test_zero_result_counting_matches_is_an_error_when_fallback_also_unlisted(self, gbp):
         session = self._session(_Recorded(AS7343))
 
         with patch("fetchaller.aliexpress.search._get_session", return_value=session):
@@ -713,10 +754,125 @@ class TestSearchAliexpress:
                 browser_solver=MagicMock(),
             )
 
-        assert session.get.await_args.args[0] == AS7343_URL
+        requested_urls = [call.args[0] for call in session.get.await_args_list]
+        assert requested_urls == [
+            AS7343_URL,
+            "https://www.aliexpress.com/w/wholesale-AS7343-spectral-sensor-module.html?page=1&minPrice=3&maxPrice=15",
+        ]
         assert set(result) == {"error"}
         assert "counted 47 matching products" in result["error"]
         assert 'sort "default" or "orders"' in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_price_asc_band_zero_result_falls_back_to_default_and_sorts_lowest_first(self, gbp):
+        session = self._session([_Recorded(AS7343), _Recorded(LD2450)])
+
+        with patch("fetchaller.aliexpress.search._get_session", return_value=session):
+            result = await search_aliexpress(
+                "AS7343 spectral sensor module",
+                sort="price_asc",
+                min_price=3,
+                max_price=15,
+                browser_solver=MagicMock(),
+            )
+
+        requested_urls = [call.args[0] for call in session.get.await_args_list]
+        assert requested_urls == [
+            AS7343_URL,
+            "https://www.aliexpress.com/w/wholesale-AS7343-spectral-sensor-module.html?page=1&minPrice=3&maxPrice=15",
+        ]
+        assert "content" in result
+        content = result["content"]
+        assert 'AliExpress returned no listings for sort "price_asc" with a price filter (while counting 47 matches)' in content
+        assert "re-ordered locally by listed price (lowest first)" in content
+        prices = [line.strip() for line in content.splitlines() if line.strip().startswith("Price: ")]
+        assert prices[0].startswith("Price: £0.99")
+        assert prices[-1] == "Price: £99.59"
+
+    @pytest.mark.asyncio
+    async def test_price_desc_band_zero_result_falls_back_and_sorts_highest_first(self, gbp):
+        session = self._session([_Recorded(AS7343), _Recorded(LD2450)])
+
+        with patch("fetchaller.aliexpress.search._get_session", return_value=session):
+            result = await search_aliexpress(
+                "AS7343 spectral sensor module",
+                sort="price_desc",
+                min_price=3,
+                max_price=15,
+                browser_solver=MagicMock(),
+            )
+
+        assert "content" in result
+        content = result["content"]
+        assert 'sort "price_desc" with a price filter' in content
+        assert "re-ordered locally by listed price (highest first)" in content
+        prices = [line.strip() for line in content.splitlines() if line.strip().startswith("Price: ")]
+        assert prices[0] == "Price: £99.59"
+        assert prices[-1].startswith("Price: £0.99")
+
+    @pytest.mark.asyncio
+    async def test_orders_band_zero_result_falls_back_to_default_without_reordering(self, gbp):
+        session = self._session([_Recorded(AS7343), _Recorded(LD2450)])
+
+        with patch("fetchaller.aliexpress.search._get_session", return_value=session):
+            result = await search_aliexpress(
+                "AS7343 spectral sensor module",
+                sort="orders",
+                min_price=3,
+                max_price=15,
+                browser_solver=MagicMock(),
+            )
+
+        assert "content" in result
+        content = result["content"]
+        assert 'AliExpress returned no listings for sort "orders" with a price filter (while counting 47 matches)' in content
+        assert "re-ordered locally" not in content
+        assert "\n\n1. 24G HLK-LD2450" in content
+
+    @pytest.mark.asyncio
+    async def test_fallback_empty_result_does_not_overwrite_counted_matches_error(self, gbp):
+        # If the initial search counted 47 matches and the fallback returns 0,
+        # keep the original error rather than falsely reporting "No products found."
+        session = self._session([_Recorded(AS7343), _Recorded(CARLINKIT)])
+
+        with patch("fetchaller.aliexpress.search._get_session", return_value=session):
+            result = await search_aliexpress(
+                "AS7343 spectral sensor module",
+                sort="price_asc",
+                min_price=3,
+                max_price=15,
+                browser_solver=MagicMock(),
+            )
+
+        assert set(result) == {"error"}
+        assert "counted 47 matching products" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_fallback_wafer_error_preserves_original_counted_matches_error(self, gbp):
+        import wafer
+
+        session = self._session([_Recorded(AS7343), wafer.WaferError("transient")])
+
+        with patch("fetchaller.aliexpress.search._get_session", return_value=session):
+            result = await search_aliexpress(
+                "AS7343 spectral sensor module",
+                sort="price_asc",
+                min_price=3,
+                max_price=15,
+                browser_solver=MagicMock(),
+            )
+
+        assert set(result) == {"error"}
+        assert "counted 47 matching products" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_soft_404_redirect_reports_clear_error(self, gbp):
+        session = self._session(_Recorded("<html><body>404</body></html>", status=200, url="https://www.aliexpress.com/s/error/404"))
+
+        with patch("fetchaller.aliexpress.search._get_session", return_value=session):
+            result = await search_aliexpress("widget", browser_solver=MagicMock())
+
+        assert result == {"error": "AliExpress search redirected to its 404 error page."}
 
     @pytest.mark.asyncio
     async def test_explicit_timeout_reaches_browser_capable_session(self, gbp):
@@ -730,12 +886,11 @@ class TestSearchAliexpress:
 
     @pytest.mark.asyncio
     async def test_limiter_wait_consumes_end_to_end_timeout(self, virtual_clock):
-        async def delayed_wait(*, extra_delay):
-            assert extra_delay == 2.0
+        async def delayed_wait():
             await asyncio.sleep(0.05)
 
         with patch(
-            "fetchaller.aliexpress.search.aliexpress_limiter.wait",
+            "fetchaller.aliexpress.search.aliexpress_search_limiter.wait",
             side_effect=delayed_wait,
         ):
             started = time.monotonic()
@@ -748,6 +903,54 @@ class TestSearchAliexpress:
 
         assert "timed out after 0.01s" in result["error"]
         assert elapsed == pytest.approx(0.01)
+
+    @pytest.mark.asyncio
+    async def test_search_uses_locale_scoped_cache_and_skips_errors(self, monkeypatch):
+        from fetchaller.cache.response_cache import ResponseCache
+
+        cache = ResponseCache()
+        session = self._session([_Recorded(LD2450), _Recorded(LD2450), _Recorded(status=500)])
+
+        with patch("fetchaller.aliexpress.search._get_session", return_value=session):
+            first = await search_aliexpress("ld2450", cache=cache, browser_solver=MagicMock())
+            second = await search_aliexpress("ld2450", cache=cache, browser_solver=MagicMock())
+            assert first == second
+            assert session.get.await_count == 1
+
+            # Switching shopping locale must not reuse a cached response from US/USD.
+            monkeypatch.setenv("SHOPPING_COUNTRY", "GB")
+            monkeypatch.setenv("SHOPPING_CURRENCY", "GBP")
+            third = await search_aliexpress("ld2450", cache=cache, browser_solver=MagicMock())
+            assert "content" in third
+            assert session.get.await_count == 2
+
+            # Errors must never be cached.
+            err = await search_aliexpress("broken", cache=cache, browser_solver=MagicMock())
+            assert "error" in err
+            assert cache.size() == 2
+
+    @pytest.mark.asyncio
+    async def test_search_and_product_use_separate_rate_limiters(self):
+        from fetchaller.ratelimit import aliexpress_limiter, aliexpress_search_limiter
+
+        assert aliexpress_search_limiter is not aliexpress_limiter
+
+    @pytest.mark.asyncio
+    async def test_429_and_challenge_defer_search_limiter(self):
+        import wafer
+
+        with patch("fetchaller.aliexpress.search.aliexpress_search_limiter.defer") as defer_mock:
+            with patch("fetchaller.aliexpress.search._get_session", return_value=self._session(_Recorded(status=429))):
+                res = await search_aliexpress("widget", browser_solver=MagicMock())
+            assert "429" in res["error"]
+            defer_mock.assert_called_once_with(15.0)
+
+            defer_mock.reset_mock()
+            exc = wafer.ChallengeDetected("tmd", "https://www.aliexpress.com/", 403)
+            with patch("fetchaller.aliexpress.search._get_session", return_value=self._session(exc)):
+                res = await search_aliexpress("widget", browser_solver=MagicMock())
+            assert "tmd" in res["error"]
+            defer_mock.assert_called_once_with(15.0)
 
     @pytest.mark.asyncio
     async def test_synchronous_parse_is_inside_end_to_end_timeout(self, gbp, virtual_clock):

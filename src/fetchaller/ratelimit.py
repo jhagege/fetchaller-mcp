@@ -139,10 +139,13 @@ class DomainRateLimiter:
 # Base 4s ensures product-after-search waits. Search adds 2s extra (6s total).
 alibaba_limiter = DomainRateLimiter(min_interval=4.0, jitter=(0.5, 1.5))
 
-# AliExpress: www/acs.aliexpress.com (search + MTop API)
-# Reviews at feedback.aliexpress.com are exempt (separate service, no bot detection).
-# Base 3s ensures product-after-search waits. Search adds 2s extra (5s total).
-aliexpress_limiter = DomainRateLimiter(min_interval=3.0, jitter=(0.5, 1.5))
+# AliExpress: separate per-host limiters for acs.aliexpress.com (MTop product API)
+# and www.aliexpress.com (search HTML) so parallel searches and product reads do
+# not serialize behind each other. Reviews at feedback.aliexpress.com are exempt.
+# Faster staggered pacing is paired with adaptive defer() backoff on 429/TMD/
+# FAIL_SYS_TRAFFIC_LIMIT.
+aliexpress_limiter = DomainRateLimiter(min_interval=1.2, jitter=(0.2, 0.5))
+aliexpress_search_limiter = DomainRateLimiter(min_interval=1.5, jitter=(0.2, 0.5))
 
 # Soylent: soylent.com / soylent.ca (Shopify stores)
 # Shopify rate-limits cart/add.js and products.json aggressively (429 after ~15 fast requests).

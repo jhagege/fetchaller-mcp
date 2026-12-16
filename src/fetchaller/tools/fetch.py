@@ -1573,7 +1573,7 @@ async def _fetch_url_impl(
         except (ValueError, IndexError):
             max_price = None
 
-        from urllib.parse import unquote
+        from ..content.aliexpress import decode_search_slug
 
         path = urlparse(url).path
         query = "aliexpress"
@@ -1581,7 +1581,15 @@ async def _fetch_url_impl(
 
         m = re.search(r"/w/wholesale-(.+?)\.html", path)
         if m:
-            query = unquote(m.group(1).replace("-", " "))
+            query = decode_search_slug(m.group(1))
+
+        switches = {
+            part.strip().lower()
+            for raw in qs.get("selectedSwitches", [])
+            for part in raw.split(",")
+        }
+        choice_only = "filtercode:choice_atm" in switches
+        free_shipping = "filtercode:freeshipping" in switches
 
         result = await search_aliexpress(
             query=query,
@@ -1589,6 +1597,8 @@ async def _fetch_url_impl(
             sort=sort,
             min_price=min_price,
             max_price=max_price,
+            choice_only=choice_only,
+            free_shipping=free_shipping,
             timeout=timeout,
             cache=cache,
             config=config,

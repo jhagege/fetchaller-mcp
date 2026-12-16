@@ -998,3 +998,29 @@ class TestSearchAliexpress:
 
         assert "error" in result
         assert "500" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_limit_caps_rendered_items_after_sort_and_isolates_cache(self, gbp):
+        from fetchaller.cache.response_cache import ResponseCache
+
+        cache = ResponseCache()
+        session = self._session([_Recorded(LD2450), _Recorded(LD2450)])
+
+        with patch("fetchaller.aliexpress.search._get_session", return_value=session):
+            res2 = await search_aliexpress("ld2450", limit=2, cache=cache, browser_solver=MagicMock())
+            res2_cached = await search_aliexpress("ld2450", limit=2, cache=cache, browser_solver=MagicMock())
+            res5 = await search_aliexpress("ld2450", limit=5, cache=cache, browser_solver=MagicMock())
+
+        assert res2 == res2_cached
+        assert session.get.await_count == 2
+        assert res2["content"].count("https://www.aliexpress.com/item/") == 2
+        assert "Showing 2 of 5 results on page 1 (pass limit=5 for all)." in res2["content"]
+        # All 5 products on the page are still remembered as snapshots even when limit=2.
+        assert get_recent_product_snapshot("1005006121923099") is not None
+        assert res5["content"].count("https://www.aliexpress.com/item/") == 5
+        assert "Showing 5 of 5" not in res5["content"]
+
+        # Invalid limit values fail closed.
+        assert "error" in await search_aliexpress("ld2450", limit=0, browser_solver=MagicMock())
+        assert "error" in await search_aliexpress("ld2450", limit=61, browser_solver=MagicMock())
+        assert "error" in await search_aliexpress("ld2450", limit=True, browser_solver=MagicMock())

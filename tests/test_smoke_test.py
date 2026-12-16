@@ -387,6 +387,7 @@ async def test_shared_live_suite_calls_every_tool_and_uses_search_ids() -> None:
         "search",
         "search_aliexpress",
         "get_aliexpress_product",
+        "get_aliexpress_products",
         "search_alibaba",
         "get_alibaba_product",
         "search_marketplace",
@@ -411,12 +412,16 @@ async def test_shared_live_suite_calls_every_tool_and_uses_search_ids() -> None:
         "get_aliexpress_product",
         {"product_id": "1005001234567890"},
     )
-    assert calls[15] == ("get_linkedin_job", {"job_id": "4445926062"})
-    assert calls[12] == (
+    assert calls[11] == (
+        "get_aliexpress_products",
+        {"product_ids": ["1005001234567890"]},
+    )
+    assert calls[16] == ("get_linkedin_job", {"job_id": "4445926062"})
+    assert calls[13] == (
         "get_alibaba_product",
         {"product_id": "1600123456789"},
     )
-    assert pace.await_count == 9
+    assert pace.await_count == 10
 
 
 @pytest.mark.asyncio
@@ -449,10 +454,13 @@ async def test_shared_live_suite_does_not_guess_product_ids_after_failed_search(
         results = await run_live_tool_suite(FakeSession())
 
     assert "get_aliexpress_product" not in calls
+    assert "get_aliexpress_products" not in calls
     assert "get_alibaba_product" not in calls
     by_name = {result.name: result for result in results}
     assert not by_name["get_aliexpress_product"].passed
     assert "not called" in by_name["get_aliexpress_product"].detail
+    assert not by_name["get_aliexpress_products"].passed
+    assert "not called" in by_name["get_aliexpress_products"].detail
     assert not by_name["get_alibaba_product"].passed
     assert "not called" in by_name["get_alibaba_product"].detail
 

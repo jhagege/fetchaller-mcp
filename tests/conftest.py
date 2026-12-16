@@ -1,9 +1,19 @@
 """Pytest fixtures for fetchaller tests."""
 
 import asyncio
+import os
+import sys
 import time
 
 import pytest
+
+# pytest-xdist workers run under execnet, whose __main__ has no __file__. html._process_context() reads that as a
+# ``python -c`` entrypoint and falls back to "fork", so the forkserver tests fail only under ``-n``. Give the worker
+# the __main__ a plain ``pytest`` run has (pytest/__main__.py, guarded by ``if __name__ == "__main__"``).
+if os.environ.get("PYTEST_XDIST_WORKER") and not getattr(sys.modules.get("__main__"), "__file__", None):
+    import pytest.__main__ as _pytest_main
+
+    sys.modules["__main__"].__file__ = _pytest_main.__file__
 
 from fetchaller import ratelimit
 from fetchaller.food import page as _food_page

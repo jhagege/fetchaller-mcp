@@ -50,7 +50,10 @@ from .tools.fetch import (
 )
 from .tools.fetch import default_timeout as fetch_default_timeout
 from .tools.get_alibaba_product import get_alibaba_product
-from .tools.get_aliexpress_product import get_aliexpress_product
+from .tools.get_aliexpress_product import (
+    get_aliexpress_product,
+    get_aliexpress_products,
+)
 from .tools.search import search_web
 from .tools.search_alibaba import search_alibaba_tool
 from .tools.search_aliexpress import search_aliexpress_tool
@@ -571,6 +574,15 @@ def _summarize_args(tool_name: str, args: dict, fetch_timeout: int | None = None
     elif tool_name == "get_aliexpress_product":
         return (
             f"product_id_len={len(str(args.get('product_id', '')))} "
+            f"reviews={args.get('include_reviews', True)} "
+            f"specs={args.get('include_specs', True)} "
+            f"timeout={args.get('timeout', 180)}s"
+        )
+    elif tool_name == "get_aliexpress_products":
+        return (
+            f"product_count={len(args.get('product_ids') or [])} "
+            f"reviews={args.get('include_reviews', False)} "
+            f"specs={args.get('include_specs', False)} "
             f"timeout={args.get('timeout', 180)}s"
         )
     elif tool_name == "search_aliexpress":
@@ -578,6 +590,7 @@ def _summarize_args(tool_name: str, args: dict, fetch_timeout: int | None = None
             f"query_len={len(str(args.get('query', '')))} "
             f"page={args.get('page', 1)} "
             f"sort={args.get('sort', 'default')} "
+            f"limit={args.get('limit', 25)} "
             f"timeout={args.get('timeout', 180)}s"
         )
     elif tool_name == "get_alibaba_product":
@@ -635,7 +648,18 @@ _TOOL_ARGUMENTS: dict[str, set[str]] = {
         "timeout",
     },
     "search": {"query", "provider", "page"},
-    "get_aliexpress_product": {"product_id", "timeout"},
+    "get_aliexpress_product": {
+        "product_id",
+        "include_reviews",
+        "include_specs",
+        "timeout",
+    },
+    "get_aliexpress_products": {
+        "product_ids",
+        "include_reviews",
+        "include_specs",
+        "timeout",
+    },
     "search_aliexpress": {
         "query",
         "page",
@@ -644,6 +668,7 @@ _TOOL_ARGUMENTS: dict[str, set[str]] = {
         "max_price",
         "choice_only",
         "free_shipping",
+        "limit",
         "timeout",
     },
     "get_alibaba_product": {"product_id", "timeout"},
@@ -790,6 +815,7 @@ _TOOL_REQUIRED = {
     "search_reddit": {"query"},
     "search": {"query", "provider"},
     "get_aliexpress_product": {"product_id"},
+    "get_aliexpress_products": {"product_ids"},
     "search_aliexpress": {"query"},
     "get_alibaba_product": {"product_id"},
     "search_alibaba": {"query"},
@@ -1047,6 +1073,7 @@ _TOOL_INTEGER_RANGES = {
     ("search_gcjobs", "min_salary"): (1, 999_999),
     ("search_meta_jobs", "limit"): (1, 100),
     ("search_uber_jobs", "limit"): (1, 100),
+    ("search_aliexpress", "limit"): (1, 60),
 }
 
 
@@ -1056,7 +1083,7 @@ _TOOL_INTEGER_RANGES = {
 # Python-truthy, so writing "false" turned the filter ON; `0`, `[]` and `None`
 # were accepted and turned it OFF. Every one of those silently inverted or
 # ignored the caller's intent against the published contract.
-_BOOLEAN_ARGS = frozenset(['choice_only', 'easy_apply', 'exclude_various_locations', 'free_shipping', 'include_remote', 'raw', 'remote_only', 'strict_location', 'strict_title', 'under_10_applicants'])
+_BOOLEAN_ARGS = frozenset(['choice_only', 'easy_apply', 'exclude_various_locations', 'free_shipping', 'include_remote', 'include_reviews', 'include_specs', 'raw', 'remote_only', 'strict_location', 'strict_title', 'under_10_applicants'])
 
 
 def _validate_tool_arguments(tool_name: str, arguments: object) -> str | None:
@@ -1193,6 +1220,19 @@ def _validate_tool_arguments(tool_name: str, arguments: object) -> str | None:
                 return "platforms must be a non-empty unique platform list"
             if len(value) != len(set(value)):
                 return "platforms must be a non-empty unique platform list"
+        if name == "product_ids":
+            if (
+                not isinstance(value, list)
+                or not 1 <= len(value) <= 15
+                or any(
+                    not isinstance(item, str)
+                    or not item.strip()
+                    or len(item) > 2048
+                    or any(ord(char) < 32 or ord(char) == 127 for char in item)
+                    for item in value
+                )
+            ):
+                return "product_ids must be a list of 1 to 15 non-empty product IDs or URLs"
 
     if arguments.get("min_price") is not None and arguments.get("max_price") is not None:
         if arguments["min_price"] > arguments["max_price"]:
@@ -1606,8 +1646,10 @@ def create_server(
             Tool(
                 name="get_aliexpress_product",
                 description=(
-                    "Get AliExpress product details including price, specifications, "
-                    "ratings, and recent reviews. Accepts a numeric product ID or full URL."
+                    "Get AliExpress product details including price, per-SKU variant pricing, "
+                    "coupons, Choice fulfillment, shipping, specifications, ratings, and recent reviews. "
+                    "Accepts a numeric product ID or full URL. Set include_reviews=false and "
+                    "include_specs=false for fast compact screening."
                 ),
                 inputSchema={
                     "type": "object",
@@ -1618,6 +1660,16 @@ def create_server(
                             "minLength": 1,
                             "maxLength": 2048,
                             "description": "Numeric product ID or full AliExpress URL",
+                        },
+                        "include_reviews": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": "Fetch and append recent buyer reviews (default: true; set false to skip reviews service)",
+                        },
+                        "include_specs": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": "Include the Specifications block (default: true; set false for compact screening)",
                         },
                         "timeout": {
                             "type": "integer",
@@ -1631,10 +1683,54 @@ def create_server(
                 },
             ),
             Tool(
+                name="get_aliexpress_products",
+                description=(
+                    "Batch-inspect 1 to 15 AliExpress products in one paced concurrent call. "
+                    "Defaults to include_reviews=false and include_specs=false so screening "
+                    "candidates returns price, per-SKU pricing, coupons, store rating, and shipping "
+                    "without spec or review bloat."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "product_ids": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 2048,
+                            },
+                            "minItems": 1,
+                            "maxItems": 15,
+                            "description": "List of 1-15 numeric product IDs or full AliExpress URLs",
+                        },
+                        "include_reviews": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Fetch and append recent buyer reviews (default: false for fast screening)",
+                        },
+                        "include_specs": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Include the Specifications block (default: false for fast screening)",
+                        },
+                        "timeout": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 300,
+                            "default": 180,
+                            "description": "End-to-end batch timeout in seconds (default: 180)",
+                        },
+                    },
+                    "required": ["product_ids"],
+                },
+            ),
+            Tool(
                 name="search_aliexpress",
                 description=(
                     "Search AliExpress products. Returns product listings with prices, "
-                    "ratings, and links. Best-effort — may fail if anti-bot protection triggers."
+                    "ratings, Choice/Free shipping badges, and links. Best-effort — may fail if anti-bot protection triggers."
                 ),
                 inputSchema={
                     "type": "object",
@@ -1678,6 +1774,13 @@ def create_server(
                             "type": "boolean",
                             "default": False,
                             "description": "Limit results to listings with free shipping",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 60,
+                            "default": 25,
+                            "description": "Maximum listings to return from the page (1-60, default: 25)",
                         },
                         "timeout": {
                             "type": "integer",
@@ -3065,6 +3168,20 @@ def create_server(
             elif name == "get_aliexpress_product":
                 result = await get_aliexpress_product(
                     product_id=arguments["product_id"],
+                    include_reviews=arguments.get("include_reviews", True),
+                    include_specs=arguments.get("include_specs", True),
+                    cache=cache,
+                    config=config,
+                    browser_solver=browser_solver,
+                    timeout=arguments.get("timeout", 180),
+                )
+                return _format_result(name, result, start_time)
+
+            elif name == "get_aliexpress_products":
+                result = await get_aliexpress_products(
+                    product_ids=arguments["product_ids"],
+                    include_reviews=arguments.get("include_reviews", False),
+                    include_specs=arguments.get("include_specs", False),
                     cache=cache,
                     config=config,
                     browser_solver=browser_solver,
@@ -3081,6 +3198,7 @@ def create_server(
                     max_price=arguments.get("max_price"),
                     choice_only=arguments.get("choice_only", False),
                     free_shipping=arguments.get("free_shipping", False),
+                    limit=arguments.get("limit", 25),
                     timeout=arguments.get("timeout", 180),
                     cache=cache,
                     config=config,

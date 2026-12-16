@@ -179,6 +179,7 @@ def _parse_search_html(
     price_sorted_band: bool = False,
     local_price_sort: str | None = None,
     note: str = "",
+    limit: int | None = None,
 ) -> dict | None:
     """Extract search results from HTML containing _init_data_.
 
@@ -227,7 +228,7 @@ def _parse_search_html(
         )
 
     _remember_search_products(products)
-    content = format_search_results(products, query, page, total, note=note)
+    content = format_search_results(products, query, page, total, note=note, limit=limit)
     return {"content": content}
 
 
@@ -257,6 +258,7 @@ async def search_aliexpress(
     max_price: float | None = None,
     choice_only: bool = False,
     free_shipping: bool = False,
+    limit: int | None = None,
     timeout: int = 180,
     cache=None,
     config=None,
@@ -276,6 +278,7 @@ async def search_aliexpress(
         max_price: Maximum price filter.
         choice_only: Limit results to AliExpress Choice listings.
         free_shipping: Limit results to listings with free shipping.
+        limit: Optional maximum number of listings to return from the page (1-60).
         timeout: End-to-end request and browser-challenge timeout in seconds.
         cache: ResponseCache instance.
         config: Config instance.
@@ -291,6 +294,8 @@ async def search_aliexpress(
         or not 0 < timeout <= 300
     ):
         return {"error": "timeout must be greater than zero and at most 300 seconds."}
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= 60):
+        return {"error": "limit must be an integer from 1 to 60."}
     if not browser_solver:
         return {"error": "AliExpress search requires a browser solver (not available). Install wafer-py[browser]."}
 
@@ -305,6 +310,8 @@ async def search_aliexpress(
     )
     country, currency = shopping_locale()
     cache_key = f"{requested_url}&__locale={country}_{currency}"
+    if limit is not None:
+        cache_key += f"&__limit={limit}"
     if cache is not None:
         cached = cache.get(cache_key)
         if cached is not None:
@@ -365,6 +372,7 @@ async def search_aliexpress(
                     html,
                     query,
                     price_sorted_band=price_sorted_band,
+                    limit=limit,
                 )
             )
             if result:
@@ -392,6 +400,7 @@ async def search_aliexpress(
                                         price_sorted_band=False,
                                         local_price_sort=local_sort,
                                         note=fallback_note,
+                                        limit=limit,
                                     )
                                 )
                                 if (

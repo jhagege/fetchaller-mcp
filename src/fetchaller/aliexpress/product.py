@@ -38,7 +38,10 @@ _MAX_SKU_PRICES = 30
 _MAX_SKU_LOOKUP_VALUES = 200
 _MAX_SKU_PATHS = 200
 _MAX_REVIEWS = 5
+_MAX_COUPONS = 8
+_MAX_BATCH_PRODUCTS = 15
 _SKU_OOS_SUFFIX = " (out of stock)"
+_SKU_NEW_SHOPPER_SUFFIX = " (new-shopper)"
 _HTML_TAG_RE = re.compile(r"<[^>]{0,500}>")
 _NEW_SHOPPER_SAVE_RE = re.compile(r"\bsave\s+(.{1,64})$", re.IGNORECASE)
 _PRICE_NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
@@ -264,6 +267,8 @@ def _bounded_sku_price_block(value: object) -> str:
         price_text = price_tail.strip()
         if price_text.endswith(_SKU_OOS_SUFFIX):
             price_text = price_text.removesuffix(_SKU_OOS_SUFFIX).strip()
+        if price_text.endswith(_SKU_NEW_SHOPPER_SUFFIX):
+            price_text = price_text.removesuffix(_SKU_NEW_SHOPPER_SUFFIX).strip()
         if (
             separator
             and label.strip()
@@ -286,18 +291,21 @@ def _price_sort_value(price_text: str) -> float:
     return value if math.isfinite(value) else float("inf")
 
 
+def _is_new_shopper_atmosphere(code: object) -> bool:
+    """Whether an MTop atmosphereCode marks a new-shopper welcome deal."""
+    atm_lower = _bounded_scalar(code, 128).lower()
+    return "new_user" in atm_lower or "welcomedeal" in atm_lower
+
+
 def _extract_mtop_new_shopper_deal(data: dict) -> tuple[bool, str]:
     """Whether MTop's PRICE_BANNER marks the price as a new-shopper welcome deal."""
     banner_mod = _as_dict(data.get("PRICE_BANNER"))
     if not banner_mod:
         return False, ""
     target_banner = _as_dict(banner_mod.get("targetSkuBanner"))
-    atm_code = _bounded_scalar(
-        target_banner.get("atmosphereCode") or banner_mod.get("atmosphereCode"),
-        128,
-    )
-    atm_lower = atm_code.lower()
-    if "new_user" not in atm_lower and "welcomedeal" not in atm_lower:
+    if not _is_new_shopper_atmosphere(
+        target_banner.get("atmosphereCode") or banner_mod.get("atmosphereCode")
+    ):
         return False, ""
     raw_text = target_banner.get("supplementaryText")
     if not isinstance(raw_text, str) or len(raw_text) > 1_000:
@@ -309,6 +317,76 @@ def _extract_mtop_new_shopper_deal(data: dict) -> tuple[bool, str]:
         if has_positive_price(amount, require_currency=True):
             return True, _display_price(amount)
     return True, ""
+
+
+def _extract_mtop_sku_new_shopper_ids(data: dict) -> set[str]:
+    """Return SKU IDs marked as new-shopper welcome deals in ``PRICE_BANNER``."""
+    banner_mod = _as_dict(data.get("PRICE_BANNER"))
+    if not banner_mod:
+        return set()
+    flagged: set[str] = set()
+    sku_banner_map = _as_dict(banner_mod.get("skuBannerMap"))
+    for sku_id, entry in list(sku_banner_map.items())[:_MAX_SKU_PATHS]:
+        sku_text = _bounded_scalar(sku_id, 64)
+        if not sku_text or not isinstance(entry, dict):
+            continue
+        if _is_new_shopper_atmosphere(entry.get("atmosphereCode")):
+            flagged.add(sku_text)
+    atm_code_map = _as_dict(banner_mod.get("atmosphereCodeMap"))
+    for sku_id, code in list(atm_code_map.items())[:_MAX_SKU_PATHS]:
+        sku_text = _bounded_scalar(sku_id, 64)
+        if sku_text and _is_new_shopper_atmosphere(code):
+            flagged.add(sku_text)
+    return flagged
+
+
+def _extract_mtop_coupons(data: dict) -> list[str]:
+    """Extract bounded coupon summaries from MTop's ``COUPON_BLOCK_PC``."""
+    coupon_mod = _as_dict(data.get("COUPON_BLOCK_PC"))
+    if not coupon_mod or coupon_mod.get("hideCouponBlock") is True:
+        return []
+    entries = _as_list(coupon_mod.get("upperCouponBlockViewList"))
+    coupons: list[str] = []
+    seen: set[str] = set()
+    for entry in entries[: _MAX_COUPONS * 2]:
+        if not isinstance(entry, dict):
+            continue
+        raw = entry.get("text")
+        if not isinstance(raw, str) or len(raw) > 1_000:
+            continue
+        plain = " ".join(_HTML_TAG_RE.sub(" ", raw).split())
+        text = normalize_currency_signs(_bounded_scalar(plain, 128))
+        if not text or not any(ch.isalnum() for ch in text) or text in seen:
+            continue
+        seen.add(text)
+        coupons.append(text)
+        if len(coupons) >= _MAX_COUPONS:
+            break
+    return coupons
+
+
+def _extract_mtop_choice(data: dict) -> bool:
+    """Whether MTop's delivery guarantee marks the listing as AliExpress Choice."""
+    guarantee = _as_dict(data.get("DELIVERY_GUARANTEE_SERVICE"))
+    if not guarantee or guarantee.get("hideDeliveryGuaranteeService") is True:
+        return False
+    params = _as_dict(guarantee.get("params"))
+    scene_type = _bounded_scalar(params.get("sceneType"), 64).lower()
+    return "choice" in scene_type
+
+
+def _extract_mtop_tax_note(data: dict) -> str:
+    """Extract bounded tax-inclusion disclosure from MTop's ``PRICE_EXTEND``."""
+    extend = _as_dict(data.get("PRICE_EXTEND"))
+    if not extend:
+        return ""
+    tax_info = _as_dict(extend.get("taxInfo"))
+    raw = tax_info.get("content")
+    if not isinstance(raw, str) or len(raw) > 500:
+        return ""
+    plain = " ".join(_HTML_TAG_RE.sub(" ", raw).split())
+    text = _bounded_scalar(plain, 128)
+    return text if _has_letters(text) else ""
 
 
 def _parse_sku_properties(
@@ -557,6 +635,9 @@ def _extract_product_data(result: dict) -> dict:
         "discount": "",
         "new_shopper_price": False,
         "new_shopper_saving": "",
+        "coupons": [],
+        "tax_note": "",
+        "is_choice": False,
         "sku_prices": "",
         "rating": "",
         "review_count": "",
@@ -634,6 +715,10 @@ def _extract_product_data(result: dict) -> dict:
     new_shopper, new_shopper_saving = _extract_mtop_new_shopper_deal(data)
     info["new_shopper_price"] = new_shopper
     info["new_shopper_saving"] = new_shopper_saving
+    sku_new_shopper_ids = _extract_mtop_sku_new_shopper_ids(data)
+    info["coupons"] = _extract_mtop_coupons(data)
+    info["tax_note"] = _extract_mtop_tax_note(data)
+    info["is_choice"] = _extract_mtop_choice(data)
 
     # Quantity
     qty_mod = _first_dict(data.get("QUANTITY_PC"), data.get("quantityModule"))
@@ -677,7 +762,10 @@ def _extract_product_data(result: dict) -> dict:
             if not sku_id_text or not has_positive_price(sp, require_currency=True):
                 continue
             label, out_of_stock = sku_meta.get(sku_id_text, ("", False))
-            suffix = _SKU_OOS_SUFFIX if out_of_stock else ""
+            suffix = (
+                (_SKU_NEW_SHOPPER_SUFFIX if sku_id_text in sku_new_shopper_ids else "")
+                + (_SKU_OOS_SUFFIX if out_of_stock else "")
+            )
             if label:
                 line = f"  {label} (SKU {sku_id_text}): {sp}{suffix}"
                 if len(line) > _MAX_DETAIL_LINE_CHARS:
@@ -689,7 +777,10 @@ def _extract_product_data(result: dict) -> dict:
     elif legacy_sku_prices:
         for idx, (sku_id_text, sp) in enumerate(list(legacy_sku_prices.items())[:_MAX_SKU_PATHS]):
             label, out_of_stock = sku_meta.get(sku_id_text, ("", False))
-            suffix = _SKU_OOS_SUFFIX if out_of_stock else ""
+            suffix = (
+                (_SKU_NEW_SHOPPER_SUFFIX if sku_id_text in sku_new_shopper_ids else "")
+                + (_SKU_OOS_SUFFIX if out_of_stock else "")
+            )
             if label:
                 line = f"  {label} (SKU {sku_id_text}): {sp}{suffix}"
                 if len(line) > _MAX_DETAIL_LINE_CHARS:
@@ -1121,6 +1212,8 @@ def _format_output(
     product_id: str,
     product_data: dict | None,
     reviews_data: dict | None,
+    *,
+    include_specs: bool = True,
 ) -> str:
     """Format merged product + reviews into structured text."""
     lines = []
@@ -1147,6 +1240,21 @@ def _format_output(
             price_parts.append(new_shopper_label(product_data.get("new_shopper_saving")))
         if price_parts:
             lines.append(f"Price: {' '.join(price_parts)}")
+
+        # Coupons & tax disclosure
+        raw_coupons = product_data.get("coupons")
+        if isinstance(raw_coupons, list):
+            clean_coupons = [
+                normalized
+                for item in raw_coupons[:_MAX_COUPONS]
+                if (normalized := normalize_currency_signs(_bounded_scalar(item, 128)))
+                and any(ch.isalnum() for ch in normalized)
+            ]
+            if clean_coupons:
+                lines.append(f"Coupons: {' | '.join(clean_coupons)}")
+        tax_note = _bounded_scalar(product_data.get("tax_note"), 128)
+        if _has_letters(tax_note):
+            lines.append(f"Tax: {tax_note}")
 
         # Rating line
         rating_parts = []
@@ -1192,6 +1300,7 @@ def _format_output(
             minimum_exclusive=True,
         )
         ship_to = _bounded_scalar(product_data.get("ship_to"), 128)
+        is_choice = product_data.get("is_choice") is True
         if shipping.lower() == "free shipping" or has_positive_price(
             shipping,
             require_currency=True,
@@ -1199,7 +1308,11 @@ def _format_output(
             ship = f"Shipping to {ship_to}: {shipping}" if _has_letters(ship_to) else f"Shipping: {shipping}"
             if delivery_days:
                 ship += f" (est. {delivery_days} days)"
+            if is_choice:
+                ship += " | Choice"
             lines.append(ship)
+        elif is_choice:
+            lines.append("Fulfillment: Choice")
 
         if product_data.get("_source") == "search_listing":
             source = "Source: verified AliExpress search listing snapshot; full product modules were unavailable."
@@ -1235,15 +1348,16 @@ def _format_output(
             lines.append("")
 
         # Specs
-        specs = _bounded_detail_block(
-            product_data.get("specs"),
-            maximum_lines=_MAX_SPECS,
-        )
-        if specs:
-            lines.append("Specifications:")
-            lines.extend(specs.splitlines())
-            lines.extend(_more_line(product_data.get("specs_more")))
-            lines.append("")
+        if include_specs:
+            specs = _bounded_detail_block(
+                product_data.get("specs"),
+                maximum_lines=_MAX_SPECS,
+            )
+            if specs:
+                lines.append("Specifications:")
+                lines.extend(specs.splitlines())
+                lines.extend(_more_line(product_data.get("specs_more")))
+                lines.append("")
 
     # Reviews section (appended to product data, or standalone if we only have reviews)
     if isinstance(reviews_data, dict) and "error" not in reviews_data:
@@ -1435,10 +1549,13 @@ async def get_product(
     browser_solver=None,
     timeout: int = 180,
     finish_by: float | None = None,
+    include_reviews: bool = True,
+    include_specs: bool = True,
 ) -> dict:
-    """Get AliExpress product details with reviews.
+    """Get AliExpress product details with optional reviews and specifications.
 
-    Tries MTop API first. Reviews are always fetched in parallel.
+    Tries MTop API first. When ``include_reviews`` is True, reviews are fetched
+    in parallel with MTop's pacing queue.
 
     Args:
         product_id: Numeric product ID or full AliExpress URL.
@@ -1448,6 +1565,8 @@ async def get_product(
         timeout: End-to-end operation deadline in seconds (1 through 180).
         finish_by: A ``time.monotonic()`` moment to finish by when that is sooner: the caller's own deadline,
             so what MTop answered is reported before the caller gives up, even with under a second left.
+        include_reviews: Whether to fetch and append recent buyer reviews.
+        include_specs: Whether to include the product Specifications block.
 
     Returns:
         Dict with ``content`` (formatted text) or ``error``.
@@ -1487,6 +1606,8 @@ async def get_product(
 
     country, currency = _mtop_locale()
     cache_key = f"https://www.aliexpress.com/item/{pid}.html?__locale={country}_{currency}"
+    if not (include_reviews and include_specs):
+        cache_key += f"&__reviews={int(include_reviews)}&__specs={int(include_specs)}"
     if cache is not None:
         cached = cache.get(cache_key)
         if cached is not None:
@@ -1501,24 +1622,33 @@ async def get_product(
     except TimeoutError:
         return {"error": "AliExpress product retrieval timed out."}
 
-    reviews_task = asyncio.create_task(fetch_reviews(pid, timeout=min(left, 15.0)))
+    reviews_task: asyncio.Task | None = (
+        asyncio.create_task(fetch_reviews(pid, timeout=min(left, 15.0)))
+        if include_reviews
+        else None
+    )
 
     try:
         await asyncio.wait_for(aliexpress_limiter.wait(), timeout=remaining())
     except TimeoutError:
-        cancel_and_detach(reviews_task)
+        if reviews_task is not None:
+            cancel_and_detach(reviews_task)
         return {"error": "AliExpress product retrieval timed out."}
     except asyncio.CancelledError:
-        cancel_and_detach(reviews_task)
+        if reviews_task is not None:
+            cancel_and_detach(reviews_task)
         raise
 
     mtop_task = asyncio.create_task(
         _fetch_mtop(pid, browser_solver=browser_solver, deadline=deadline)
     )
+    active_tasks: set[asyncio.Task] = (
+        {mtop_task, reviews_task} if reviews_task is not None else {mtop_task}
+    )
 
     try:
         done, pending = await asyncio.wait(
-            {mtop_task, reviews_task},
+            active_tasks,
             timeout=remaining(),
             return_when=asyncio.FIRST_COMPLETED,
         )
@@ -1529,11 +1659,11 @@ async def get_product(
             except BaseException:
                 early = None
             if isinstance(early, dict) and early.get("_error") == "product_not_found":
-                cancel_and_detach(reviews_task)
+                cancel_and_detach(*pending)
                 return {"error": f"Product {pid} not found (delisted or unavailable)."}
         if pending:
             wait_limit = remaining()
-            if pending == {reviews_task}:
+            if reviews_task is not None and pending == {reviews_task}:
                 wait_limit = min(wait_limit, 15.0)
             more_done, pending = await asyncio.wait(
                 pending,
@@ -1541,14 +1671,14 @@ async def get_product(
             )
             done |= more_done
     except TimeoutError:  # the deadline passed while waiting
-        cancel_and_detach(mtop_task, reviews_task)
+        cancel_and_detach(*active_tasks)
         return {"error": "AliExpress product retrieval timed out."}
     except asyncio.CancelledError:
-        cancel_and_detach(mtop_task, reviews_task)
+        cancel_and_detach(*active_tasks)
         raise
 
     if pending:
-        cancel_and_detach(mtop_task, reviews_task)
+        cancel_and_detach(*pending)
         if mtop_task in pending:
             return {"error": "AliExpress product retrieval timed out."}
         # Only the reviews ran out of time: what MTop answered (a product or a refusal) still stands.
@@ -1560,28 +1690,34 @@ async def get_product(
         product_data = mtop_task.result()
     except (asyncio.CancelledError, Exception):  # noqa: BLE001
         return {"error": "Could not retrieve product details. MTop API may be blocked."}
-    if reviews_task in pending:
-        reviews_data = {"error": "the reviews request timed out"}
-    else:
-        try:
-            reviews_data = reviews_task.result()
-        except (asyncio.CancelledError, Exception):  # noqa: BLE001
-            reviews_data = {"error": "the reviews request failed"}
 
-    if not isinstance(reviews_data, dict) or (
-        "error" not in reviews_data and not isinstance(reviews_data.get("productEvaluationStatistic"), dict)
-    ):  # null, a bare value or an empty object where the reviews belong (an unreviewed item counts zero of them)
-        reviews_data = {"error": "the reviews service answered without its reviews"}
-    # A read whose reviews did not come back is answered but not cached: a retry may get them
-    partial = {"partial": True} if "error" in reviews_data else {}
+    if reviews_task is None:
+        reviews_data = None
+        partial: dict = {}
+    else:
+        if reviews_task in pending:
+            reviews_data = {"error": "the reviews request timed out"}
+        else:
+            try:
+                reviews_data = reviews_task.result()
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                reviews_data = {"error": "the reviews request failed"}
+
+        if not isinstance(reviews_data, dict) or (
+            "error" not in reviews_data
+            and not isinstance(reviews_data.get("productEvaluationStatistic"), dict)
+        ):  # null, a bare value or an empty object where the reviews belong (an unreviewed item counts zero of them)
+            reviews_data = {"error": "the reviews service answered without its reviews"}
+        # A read whose reviews did not come back is answered but not cached: a retry may get them
+        partial = {"partial": True} if "error" in reviews_data else {}
 
     # Product delisted — return clear error
     if product_data and product_data.get("_error") == "product_not_found":
         return {"error": f"Product {pid} not found (delisted or unavailable)."}
 
-    # MTop succeeded — format structured data + reviews
+    # MTop succeeded — format structured data + optional reviews
     if _has_useful_product_data(product_data, expected_product_id=pid):
-        content = _format_output(pid, product_data, reviews_data)
+        content = _format_output(pid, product_data, reviews_data, include_specs=include_specs)
         if cache is not None and not partial:
             cache.set(cache_key, content, "text/plain")
         return {"content": content, **partial}
@@ -1594,7 +1730,12 @@ async def get_product(
 
     product_data = _get_recent_search_product(pid)
     if _has_useful_product_data(product_data, expected_product_id=pid):
-        return {"content": _format_output(pid, {**product_data, **refusal}, reviews_data), **partial}
+        return {
+            "content": _format_output(
+                pid, {**product_data, **refusal}, reviews_data, include_specs=include_specs
+            ),
+            **partial,
+        }
 
     # MTop is the preferred structured source, but wafer 0.4.3 also exposes a
     # validated real-browser render contract. The Chrome extractor above was
@@ -1613,7 +1754,12 @@ async def get_product(
         return {"error": "AliExpress product retrieval timed out."}
     if _has_useful_product_data(product_data, expected_product_id=pid):
         product_data.update(refusal)
-        return {"content": _format_output(pid, product_data, reviews_data), **partial}
+        return {
+            "content": _format_output(
+                pid, product_data, reviews_data, include_specs=include_specs
+            ),
+            **partial,
+        }
 
     # Reviews do not identify a purchasable product or provide its price,
     # variants, or specifications.  Returning them as a successful product
@@ -1624,3 +1770,85 @@ async def get_product(
     if refusal.get("_mtop_refused"):
         return {"error": f"Could not retrieve product {pid}: its product API (MTop) {_mtop_refusal(refusal)}."}
     return {"error": "Could not retrieve product details. MTop API may be blocked."}
+
+
+async def get_products(
+    product_ids: list[str],
+    *,
+    include_reviews: bool = False,
+    include_specs: bool = False,
+    cache=None,
+    config=None,
+    browser_solver=None,
+    timeout: int = 180,
+) -> dict:
+    """Fetch multiple AliExpress products in one paced concurrent batch.
+
+    Defaults to ``include_reviews=False`` and ``include_specs=False`` so
+    screening 5-15 search candidates returns price, SKU pricing, coupons,
+    store rating, and shipping to the configured country without spec/review
+    bloat or extra ``feedback.aliexpress.com`` calls.
+    """
+    if (
+        not isinstance(product_ids, list)
+        or not 1 <= len(product_ids) <= _MAX_BATCH_PRODUCTS
+        or any(not isinstance(item, str) or not item.strip() for item in product_ids)
+    ):
+        return {
+            "error": f"product_ids must be a list of 1 to {_MAX_BATCH_PRODUCTS} non-empty product IDs or URLs."
+        }
+    if type(timeout) is not int or not 1 <= timeout <= 300:
+        return {"error": "timeout must be an integer from 1 to 300."}
+
+    finish_by = time.monotonic() + timeout
+    per_item_timeout = min(timeout, 180)
+
+    # Deduplicate by extracted ID while preserving caller order and surfacing
+    # invalid entries as per-item errors.
+    unique_items: list[tuple[str, str | None]] = []
+    seen_pids: set[str] = set()
+    for raw in product_ids:
+        pid = extract_product_id(raw)
+        if pid is not None:
+            if pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+        unique_items.append((raw, pid))
+
+    async def fetch_one(raw: str, pid: str | None) -> tuple[str, dict]:
+        if pid is None:
+            return raw, {"error": f"Could not extract product ID from: {raw}"}
+        res = await get_product(
+            pid,
+            cache=cache,
+            config=config,
+            browser_solver=browser_solver,
+            timeout=per_item_timeout,
+            finish_by=finish_by,
+            include_reviews=include_reviews,
+            include_specs=include_specs,
+        )
+        return pid, res
+
+    outcomes = await asyncio.gather(*(fetch_one(raw, pid) for raw, pid in unique_items))
+
+    ok_blocks: list[str] = []
+    err_lines: list[str] = []
+    for label, res in outcomes:
+        if "content" in res and isinstance(res["content"], str) and res["content"].strip():
+            ok_blocks.append(res["content"].strip())
+        else:
+            err_msg = _bounded_scalar(res.get("error"), 256) or "unavailable"
+            err_lines.append(f"[{_bounded_scalar(label, 64)}] Error: {err_msg}")
+
+    if not ok_blocks:
+        if len(err_lines) == 1:
+            return {"error": err_lines[0]}
+        return {"error": "All AliExpress product lookups failed:\n" + "\n".join(err_lines)}
+
+    header = f"AliExpress batch lookup: {len(ok_blocks)}/{len(outcomes)} succeeded"
+    sections = [header, *ok_blocks]
+    if err_lines:
+        sections.append("Errors:\n" + "\n".join(err_lines))
+    combined = "\n\n---\n\n".join(sections)
+    return {"content": _bounded_output(combined.splitlines())}

@@ -30,6 +30,7 @@ from fetchaller.aliexpress.product import (
     _normalized_mtop_price,
     extract_product_id,
     get_product,
+    get_products,
 )
 from fetchaller.aliexpress.search import _clear_product_snapshots, _parse_search_html, get_recent_product_snapshot
 
@@ -117,12 +118,14 @@ class TestExtractProductData:
         # IP's currency: a bare "$" would read as that currency.
         assert (data["sale_price"], data["original_price"]) == ("US $1.09", "US $6.15")
         assert (data["new_shopper_price"], data["new_shopper_saving"]) == (True, "US $5.06")
+        assert data["coupons"] == ["US $2.00 off on US $15.00"] or data["coupons"] == ["$2.00 off on $15.00"]
+        assert data["is_choice"] is True
         sku_lines = data["sku_prices"].splitlines()
         assert sku_lines[0] == (
-            "  Bundle=LD2450, Ships From=China Mainland, Color=1pcs (SKU 12000035851121206): US $1.09"
+            "  Bundle=LD2450, Ships From=China Mainland, Color=1pcs (SKU 12000035851121206): US $1.09 (new-shopper)"
         )
         assert (
-            "  Bundle=LD2450 Test KIT, Ships From=China Mainland, Color=10pcs (SKU 12000035851121219): US $60.75 (out of stock)"
+            "  Bundle=LD2450 Test KIT, Ships From=China Mainland, Color=10pcs (SKU 12000035851121219): US $60.75 (new-shopper) (out of stock)"
             in sku_lines
         )
         assert (data["rating"], data["review_count"]) == ("4.8", "173")
@@ -140,8 +143,9 @@ class TestExtractProductData:
 
         assert (data["sale_price"], data["original_price"]) == ("£0.87", "£4.90")
         assert (data["new_shopper_price"], data["new_shopper_saving"]) == (True, "£4.03")
+        assert data["coupons"] == ["£1.59 off on £11.96"]
         assert (
-            "  Bundle=LD2450 Test KIT, Ships From=China Mainland, Color=10pcs (SKU 12000035851121219): £48.42 (out of stock)"
+            "  Bundle=LD2450 Test KIT, Ships From=China Mainland, Color=10pcs (SKU 12000035851121219): £48.42 (new-shopper) (out of stock)"
             in data["sku_prices"].splitlines()
         )
         assert "￡" not in _format_output(PRODUCT_ID, data, None)
@@ -167,7 +171,9 @@ class TestExtractProductData:
         assert data["shipping"] == "Free shipping"
         assert data["ship_to"] == "Canada"
         assert data["delivery_days"] == "14"
-        assert data["sku_prices"] == "  Color=8GB 128GB Grey (SKU 12000058211905285): C$518.68"
+        assert data["sku_prices"] == "  Color=8GB 128GB Grey (SKU 12000058211905285): C$518.68 (new-shopper)"
+        assert data["coupons"] == ["C$55.00 off on C$455.00"]
+        assert data["is_choice"] is True
         assert (data["new_shopper_price"], data["new_shopper_saving"]) == (True, "C$776.31")
 
     def test_sku_pricing_orders_in_stock_cheapest_first_and_marks_sold_out(self):
@@ -182,9 +188,9 @@ class TestExtractProductData:
         # All in-stock SKUs come before sold-out SKUs, sorted cheapest first.
         assert sku_lines[:7] == in_stock
         assert sku_lines[7:] == sold_out
-        assert in_stock[0].endswith(": US $1.09")
-        assert in_stock[-1].endswith(": US $42.35")
-        assert sold_out[-1].endswith(": US $60.75 (out of stock)")
+        assert in_stock[0].endswith(": US $1.09 (new-shopper)")
+        assert in_stock[-1].endswith(": US $42.35 (new-shopper)")
+        assert sold_out[-1].endswith(": US $60.75 (new-shopper) (out of stock)")
 
         rendered = _format_output(PRODUCT_ID, data, None)
         assert "SKU Pricing:\n" + "\n".join(sku_lines) in rendered
@@ -1502,3 +1508,174 @@ class TestGetProductMTopFailure:
 
         assert result == {"_mtop_refused": ["FAIL_SYS_TRAFFIC_LIMIT"]}
         defer_mock.assert_called_once_with(10.0)
+
+    def test_mixed_sku_new_shopper_coupons_choice_and_tax_note_rendering(self):
+        payload = {
+            "data": {
+                "result": {
+                    "itemId": "1005013362983081",
+                    "PRODUCT_TITLE": {"text": "SG116 MAX Brushless RC Car"},
+                    "SHOP_CARD_PC": {"storeName": "RC Choice Store", "sellerPositiveRate": "97.5"},
+                    "PRICE": {
+                        "targetSkuPriceInfo": {
+                            "salePriceString": "US $39.59",
+                            "originalPriceString": "US $105.73",
+                        },
+                        "skuPriceInfoMap": {
+                            "1200001": {"salePriceString": "US $39.59"},
+                            "1200002": {"salePriceString": "US $71.70"},
+                            "1200003": {"salePriceString": "US $89.00"},
+                        },
+                    },
+                    "PRICE_BANNER": {
+                        "atmosphereCode": "new_user_platform_allowance_atm",
+                        "targetSkuBanner": {
+                            "atmosphereCode": "new_user_platform_allowance_atm",
+                            "supplementaryText": "<span> New shoppers save US $66.14 </span>",
+                        },
+                        "skuBannerMap": {
+                            "1200001": {"atmosphereCode": "new_user_platform_allowance_atm"},
+                            "1200002": {"atmosphereCode": "new_user_platform_allowance_atm"},
+                            "1200003": {"atmosphereCode": "big_sale_atm"},
+                        },
+                    },
+                    "COUPON_BLOCK_PC": {
+                        "hideCouponBlock": False,
+                        "upperCouponBlockViewList": [
+                            {"text": '<span style="color:#F00633;">US $6.00 off on US $50.00</span>'},
+                            {"text": "US $6.00 off on US $50.00"},
+                            {"text": "US $12.00 off on US $90.00"},
+                        ],
+                    },
+                    "DELIVERY_GUARANTEE_SERVICE": {
+                        "hideDeliveryGuaranteeService": False,
+                        "params": {"sceneType": "ONLY_CHOICE"},
+                    },
+                    "PRICE_EXTEND": {
+                        "taxInfo": {"content": "Tax excluded, add at checkout if applicable"},
+                    },
+                    "SKU": {
+                        "skuProperties": [
+                            {
+                                "skuPropertyId": 14,
+                                "skuPropertyName": "Color",
+                                "skuPropertyValues": [
+                                    {"propertyValueIdLong": 1, "propertyValueDisplayName": "SG116PRO-1B"},
+                                    {"propertyValueIdLong": 2, "propertyValueDisplayName": "SG116MAX-1B"},
+                                    {"propertyValueIdLong": 3, "propertyValueDisplayName": "SG116MAX-2B"},
+                                ],
+                            }
+                        ],
+                        "skuPaths": [
+                            {"skuIdStr": "1200001", "path": "14:1", "salable": True, "skuStock": 10},
+                            {"skuIdStr": "1200002", "path": "14:2", "salable": True, "skuStock": 5},
+                            {"skuIdStr": "1200003", "path": "14:3", "salable": False, "skuStock": 0},
+                        ],
+                    },
+                    "PRODUCT_PROP_PC": {"showedProps": [{"attrName": "Scale", "attrValue": "1:16"}]},
+                }
+            }
+        }
+        data = _extract_product_data(payload)
+        full = _format_output("1005013362983081", data, None, include_specs=True)
+        compact = _format_output("1005013362983081", data, None, include_specs=False)
+
+        assert "Coupons: US $6.00 off on US $50.00 | US $12.00 off on US $90.00" in full
+        assert "Tax: Tax excluded, add at checkout if applicable" in full
+        assert "Fulfillment: Choice" in full
+        assert "  Color=SG116PRO-1B (SKU 1200001): US $39.59 (new-shopper)" in full
+        assert "  Color=SG116MAX-1B (SKU 1200002): US $71.70 (new-shopper)" in full
+        assert "  Color=SG116MAX-2B (SKU 1200003): US $89.00 (out of stock)" in full
+        assert "1200003): US $89.00 (new-shopper)" not in full
+        assert "Specifications:" in full
+        assert "Specifications:" not in compact
+
+    @pytest.mark.asyncio
+    async def test_get_product_compact_skips_reviews_and_uses_distinct_cache_key(self):
+        from fetchaller.cache.response_cache import ResponseCache
+
+        cache = ResponseCache()
+        mtop = AsyncMock(return_value=_extract_product_data(READ_USD))
+        reviews = AsyncMock(return_value=REVIEWS)
+
+        with (
+            patch("fetchaller.aliexpress.product.aliexpress_limiter.wait", new_callable=AsyncMock),
+            patch("fetchaller.aliexpress.product._fetch_mtop", mtop),
+            patch("fetchaller.aliexpress.product.fetch_reviews", reviews),
+        ):
+            compact = await get_product(
+                PRODUCT_ID,
+                cache=cache,
+                include_reviews=False,
+                include_specs=False,
+            )
+            assert "content" in compact
+            assert "partial" not in compact
+            assert reviews.await_count == 0
+            assert "Specifications:" not in compact["content"]
+            assert "Recent reviews:" not in compact["content"]
+            assert "SKU Pricing:" in compact["content"]
+
+            # Repeat compact call hits cache.
+            compact_again = await get_product(
+                PRODUCT_ID,
+                cache=cache,
+                include_reviews=False,
+                include_specs=False,
+            )
+            assert compact_again == compact
+            assert mtop.await_count == 1
+
+            # Full read uses its own cache key and fetches specs + reviews.
+            full = await get_product(PRODUCT_ID, cache=cache)
+            assert mtop.await_count == 2
+            assert reviews.await_count == 1
+            assert "Specifications:" in full["content"]
+            assert "Recent reviews:" in full["content"]
+
+    @pytest.mark.asyncio
+    async def test_get_products_batch_dedupes_and_handles_partial_errors(self):
+        good_data = _extract_product_data(READ_USD)
+
+        async def fake_mtop(pid, **_kwargs):
+            if pid == PRODUCT_ID:
+                return good_data
+            return {"_error": "product_not_found"}
+
+        reviews = AsyncMock(return_value=REVIEWS)
+        with (
+            patch("fetchaller.aliexpress.product.aliexpress_limiter.wait", new_callable=AsyncMock),
+            patch("fetchaller.aliexpress.product._fetch_mtop", side_effect=fake_mtop),
+            patch("fetchaller.aliexpress.product.fetch_reviews", reviews),
+        ):
+            res = await get_products(
+                [
+                    PRODUCT_ID,
+                    f"https://he.aliexpress.com/item/{PRODUCT_ID}.html",
+                    MISSING_ID,
+                    "not-an-id",
+                ]
+            )
+
+        assert "content" in res
+        assert reviews.await_count == 0
+        assert "AliExpress batch lookup: 1/3 succeeded" in res["content"]
+        assert "SKU Pricing:" in res["content"]
+        assert "Specifications:" not in res["content"]
+        assert "Errors:" in res["content"]
+        assert f"[{MISSING_ID}] Error:" in res["content"]
+        assert "[not-an-id] Error:" in res["content"]
+
+    @pytest.mark.asyncio
+    async def test_get_products_batch_fails_closed_when_all_fail_or_invalid_args(self):
+        assert "error" in await get_products([])
+        assert "error" in await get_products(["1005000000000001"] * 16)
+        assert "error" in await get_products([PRODUCT_ID], timeout=301)
+
+        with (
+            patch("fetchaller.aliexpress.product.aliexpress_limiter.wait", new_callable=AsyncMock),
+            patch("fetchaller.aliexpress.product._fetch_mtop", AsyncMock(return_value={"_error": "product_not_found"})),
+        ):
+            res = await get_products([MISSING_ID])
+        assert "error" in res
+        assert "not found" in res["error"]

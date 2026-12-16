@@ -64,6 +64,7 @@ async def test_exact_tool_surface_has_strict_schemas(server):
         "search_reddit",
         "search",
         "get_aliexpress_product",
+        "get_aliexpress_products",
         "search_aliexpress",
         "get_alibaba_product",
         "search_alibaba",
@@ -151,6 +152,11 @@ async def test_exact_tool_surface_has_strict_schemas(server):
             "get_aliexpress_product",
             "get_aliexpress_product",
             {"product_id": "1005006727707575"},
+        ),
+        (
+            "get_aliexpress_products",
+            "get_aliexpress_products",
+            {"product_ids": ["1005006727707575", "1005006727707576"]},
         ),
         (
             "search_aliexpress",
@@ -1285,9 +1291,12 @@ async def test_every_advertised_integer_bound_is_actually_accepted(server):
             spec = _properties.get(name) or {}
             if spec.get("enum"):
                 return spec["enum"][0]
-            return {"string": "microsoft", "integer": 1, "boolean": True}.get(
-                spec.get("type"), "microsoft"
-            )
+            return {
+                "string": "microsoft",
+                "integer": 1,
+                "boolean": True,
+                "array": ["1005006727707575"],
+            }.get(spec.get("type"), "microsoft")
 
         needed = list(tool.inputSchema.get("required") or [])
         any_required = _TOOL_ANY_REQUIRED.get(tool.name)
@@ -1511,3 +1520,63 @@ async def test_fetch_with_no_timeout_survives_a_page_number_int_cannot_read(serv
     with patch("fetchaller.server.fetch_url", new_callable=AsyncMock, return_value={"error": "x"}) as fetch:
         await _call_tool(server, "fetch", {"url": url})
     assert fetch.await_args.kwargs["timeout"] >= 10
+
+
+@pytest.mark.asyncio
+async def test_aliexpress_new_tool_options_dispatch_and_validate(server):
+    with patch(
+        "fetchaller.server.get_aliexpress_product",
+        new_callable=AsyncMock,
+        return_value={"content": "ok"},
+    ) as prod_mock:
+        res = await _call_tool(
+            server,
+            "get_aliexpress_product",
+            {"product_id": "1005006727707575", "include_reviews": False, "include_specs": False},
+        )
+    assert res.isError is False
+    assert prod_mock.await_args.kwargs["include_reviews"] is False
+    assert prod_mock.await_args.kwargs["include_specs"] is False
+
+    bad_bool = await _call_tool(
+        server,
+        "get_aliexpress_product",
+        {"product_id": "1005006727707575", "include_reviews": "false"},
+    )
+    assert bad_bool.isError is True
+
+    with patch(
+        "fetchaller.server.get_aliexpress_products",
+        new_callable=AsyncMock,
+        return_value={"content": "batch ok"},
+    ) as batch_mock:
+        batch_res = await _call_tool(
+            server,
+            "get_aliexpress_products",
+            {"product_ids": ["1005006727707575", "1005006727707576"]},
+        )
+    assert batch_res.isError is False
+    assert batch_mock.await_args.kwargs["include_reviews"] is False
+    assert batch_mock.await_args.kwargs["include_specs"] is False
+
+    too_many = await _call_tool(
+        server,
+        "get_aliexpress_products",
+        {"product_ids": ["1005006727707575"] * 16},
+    )
+    assert too_many.isError is True
+
+    with patch(
+        "fetchaller.server.search_aliexpress_tool",
+        new_callable=AsyncMock,
+        return_value={"content": "search ok"},
+    ) as search_mock:
+        s_default = await _call_tool(server, "search_aliexpress", {"query": "rc car"})
+        s_custom = await _call_tool(server, "search_aliexpress", {"query": "rc car", "limit": 60})
+    assert s_default.isError is False
+    assert search_mock.await_args_list[0].kwargs["limit"] == 25
+    assert s_custom.isError is False
+    assert search_mock.await_args_list[1].kwargs["limit"] == 60
+
+    s_too_high = await _call_tool(server, "search_aliexpress", {"query": "rc car", "limit": 61})
+    assert s_too_high.isError is True

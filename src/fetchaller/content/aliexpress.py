@@ -626,12 +626,14 @@ def format_search_results(
     *,
     answer: str | None = None,
     note: str = "",
+    limit: int | None = None,
 ) -> str:
     """Format search results into numbered list.
 
     ``answer`` is AliExpress's own explanation of an empty page
     (``zero_result_answer``); it is shown only when nothing is listed.
     ``note`` is an optional disclosure shown right below the header.
+    ``limit`` caps how many products from the page are rendered (1..60).
     """
     products = valid_search_products(products)
     query_text = _query_text(query)
@@ -647,10 +649,18 @@ def format_search_results(
     if not products:
         return f"{header}\n\nNo products found." + (f"\n\n{answer}" if answer else "")
 
+    max_items = (
+        min(limit, _MAX_SEARCH_PRODUCTS)
+        if isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1
+        else _MAX_SEARCH_PRODUCTS
+    )
+    visible = products[:max_items]
+
     prefix = f"{header}\n\n"
     formatted: list[str] = []
     length = len(prefix)
-    for index, product in enumerate(products[:_MAX_SEARCH_PRODUCTS]):
+    truncated = False
+    for index, product in enumerate(visible):
         item = _format_search_product(
             index + 1 + (page_number - 1) * _MAX_SEARCH_PRODUCTS,
             product,
@@ -668,9 +678,17 @@ def format_search_results(
                 ):
                     break
             formatted.append(marker)
+            truncated = True
             break
         formatted.append(item)
         length += separator + len(item)
+    if not truncated and len(products) > len(visible):
+        footer = (
+            f"Showing {len(visible)} of {len(products)} results on page {page_number} "
+            f"(pass limit={len(products)} for all)."
+        )
+        if length + 2 + len(footer) <= _MAX_SEARCH_OUTPUT_CHARS:
+            formatted.append(footer)
     return prefix + "\n\n".join(formatted)
 
 

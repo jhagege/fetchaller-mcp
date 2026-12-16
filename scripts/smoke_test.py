@@ -38,6 +38,7 @@ EXPECTED_TOOLS = [
     "search_reddit",
     "search",
     "get_aliexpress_product",
+    "get_aliexpress_products",
     "search_aliexpress",
     "get_alibaba_product",
     "search_alibaba",
@@ -673,6 +674,13 @@ async def run_live_tool_suite(
                     "not called: no semantically valid product ID from live search",
                 )
             )
+            results.append(
+                Result(
+                    "get_aliexpress_products",
+                    False,
+                    "not called: no semantically valid product ID from live search",
+                )
+            )
         else:
             await _pace_domain(last_call, "aliexpress.com")
             product = await _call(
@@ -689,6 +697,16 @@ async def run_live_tool_suite(
             elif "Source: the product page as AliExpress rendered it" in product.text:
                 product.detail += " [served from the browser-rendered page: MTop NOT exercised]"
             results.append(product)
+            await _pace_domain(last_call, "aliexpress.com")
+            results.append(
+                await _call(
+                    session,
+                    "get_aliexpress_products",
+                    {"product_ids": [aliexpress_id]},
+                    minimum_chars=100,
+                    semantic_check=_validate_aliexpress_product(aliexpress_id),
+                )
+            )
 
     if not skip_alibaba:
         await _pace_domain(last_call, "alibaba.com")
